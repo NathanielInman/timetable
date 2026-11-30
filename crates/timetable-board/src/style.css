@@ -178,6 +178,100 @@ window.timetable * { font-family: inherit; }
 
 .btns.view button { padding: 1px 9px; font-size: 10.5px; }
 
+/* ---- the Day | Month switch: the same place in both views ---- */
+.seg {
+  background: @tt_well;
+  border: 1px solid @tt_tile_border;
+  border-radius: 9px;
+  padding: 2px;
+}
+.seg button {
+  background: transparent;
+  border: none;
+  border-radius: 7px;
+  box-shadow: none;
+  color: @tt_dim;
+  min-height: 0;
+  min-width: 0;
+  padding: 3px 11px;
+  font-size: 12px;
+  font-weight: bold;
+}
+.seg button:hover { background: @tt_tile_hover; color: @tt_fg; }
+.seg button.on { background: @tt_accent; color: @tt_well; }
+.seg button.on .k { opacity: 0; }
+/* A key printed on its button. */
+.k {
+  font-size: 9.5px;
+  font-weight: normal;
+  border: 1px solid;
+  border-radius: 3px;
+  padding: 0 3px;
+  opacity: 0.6;
+}
+
+/* ---- the month ---- */
+.month .month-name { font-size: 11px; color: @tt_fg; }
+.month .free-left { color: @tt_free; }
+.month .dow {
+  color: @tt_dim;
+  font-size: 10px;
+  font-weight: bold;
+  letter-spacing: 1px;
+  padding-left: 8px;
+}
+.month .dow.we { color: @tt_idle; }
+.month .cell {
+  background: @tt_tile;
+  border: 1px solid @tt_tile_border;
+  border-radius: 8px;
+  margin: 2px;
+  padding: 4px 6px 5px 6px;
+}
+.month .cell:hover { background: @tt_tile_hover; }
+.month .cell.we { background: alpha(@tt_well, 0.55); }
+.month .cell.we:hover { background: @tt_tile_hover; }
+.month .cell.out { opacity: 0.45; }
+.month .cell.past .num { color: @tt_dim; }
+.month .cell.today { border-color: @tt_accent; background: alpha(@tt_accent, 0.06); }
+.month .cell.today .num { background: @tt_accent; color: @tt_well; border-radius: 5px; padding: 0 5px; }
+/* The cursor: where Enter goes, and the day the day view shows. */
+.month .cell.sel { border-color: alpha(@tt_soon, 0.85); box-shadow: inset 0 0 0 1px alpha(@tt_soon, 0.85); }
+.month .num { font-weight: bold; font-size: 12px; font-feature-settings: "tnum"; }
+.month .free { color: @tt_free; font-size: 9.5px; }
+.mini { background: @tt_well; border-radius: 3px; }
+.mini .blk { background: alpha(@tt_accent, 0.6); border-radius: 2px; }
+.mini .blk.own { background: alpha(@tt_free, 0.38); }
+.mini .blk.maybe {
+  background-image: repeating-linear-gradient(135deg, alpha(@tt_well, 0.55) 0px, alpha(@tt_well, 0.55) 2px, transparent 2px, transparent 4px);
+}
+.mini .blk.unanswered { background: transparent; border: 1px dashed alpha(@tt_fg, 0.7); }
+.mini .blk.past { opacity: 0.4; }
+.mini .blk.next { background: @tt_soon; opacity: 1; }
+.mini .nowline { background: @tt_now; }
+.rib {
+  background: alpha(@tt_clock, 0.22);
+  color: @tt_clock;
+  font-size: 9.5px;
+  border-radius: 4px;
+  padding: 0 6px;
+}
+.rib.cont-l { border-top-left-radius: 0; border-bottom-left-radius: 0; }
+.rib.cont-r { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+
+/* The month in the timeline's left column. */
+.mm .h { color: @tt_dim; font-size: 9px; font-weight: bold; }
+.mm .mday { border-radius: 5px; padding: 2px 0 0 0; }
+.mm .mday:hover { background: @tt_tile_hover; }
+.mm .mday .n { font-size: 11px; font-feature-settings: "tnum"; }
+.mm .mday.we .n { color: @tt_dim; }
+.mm .mday.out .n { color: @tt_idle; }
+.mm .mday.today { background: @tt_accent; }
+.mm .mday.today .n { color: @tt_well; font-weight: bold; }
+.mm .mday.shown { box-shadow: inset 0 0 0 1px @tt_soon; }
+.mm .dots { color: @tt_accent; font-size: 11px; letter-spacing: 1px; min-height: 9px; margin-top: -4px; }
+.mm .mday.today .dots { color: @tt_well; }
+
 /* ---- the rest of today ---- */
 .rows .time { color: @tt_dim; font-feature-settings: "tnum"; }
 .rows .past { color: @tt_idle; }

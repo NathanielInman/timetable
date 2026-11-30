@@ -21,7 +21,8 @@ the spec.
 ## Non-goals
 
 - **Not a calendar client.** No editing, no accepting invites, no OAuth.
-  Right-click opens a real calendar app.
+  The month view shows the calendar's shape; changes happen in Google
+  Calendar, which any event opens.
 - **No do not disturb of its own.** Reminders are ordinary notifications;
   swaync decides whether they show.
 - **One calendar.** One feed (or file) per daemon.
@@ -323,12 +324,60 @@ otherwise colored as usual.
 Every event in the day, each row and the card's title opens the event in
 Google Calendar on a click (see Editing in Google Calendar).
 
-`‹` and `›` beside the day (and the arrow keys) step through the agenda's
-days, from `calendar.past_days` back to `calendar.future_days` ahead, and
+`‹` and `›` beside the day (and the arrow keys) step to any day, and
 **Today** (and `t`) comes back. Another day lists all of its events, its
 all-day ones first; tomorrow's header says how much is free and a past
 day's does not. The next meeting and focus cards stay about now, and the
-drawer opens on today again after it closes. Children are
+drawer opens on today again after it closes.
+
+### The month
+
+A **Day | Month** switch sits in the header beside the chip, in the same
+place in both views; `m` flips it. One date is the cursor for both: the day
+the day view shows is the day the month outlines (amber), and every way of
+moving (the arrows, `‹` `›`, paging, a click) moves that date.
+
+The month view keeps the header and the next meeting card (Join stays one
+click away) and puts six weeks in place of the rest, starting on
+`calendar.week_start` (Sunday by default). Each day is a cell: its date
+(filled in the accent on today), its free time from now on in green (gaps of
+`day.min_gap` or more between `day.start` and `day.end`, own time counting
+as free; none for days gone by, and none on a weekend with nothing timed),
+and a tiny day strip along its foot over the same span, drawn the way the
+day strip is: meetings in the accent, own time soft green, a `maybe`
+striped, an `unanswered` one outlined, past events faded, the next meeting
+amber and a red now tick on today. All-day events run as ribbons across
+the days they cover, two lanes per week, squared off where they carry into
+the next or the last week. Weekends sit in the well color, days of the next
+and last month are faded. A cell's tooltip lists its events. A click (or
+`Enter`) opens that day in the day view, in whichever layout was last used;
+**Month** goes back.
+
+`«` `‹` `›` `»` page a year or a month (`PgUp` `PgDn`, with `Shift` for a
+year), to any month, keeping the day of the month where it can (Jan 31
+plus a month is Feb 28). **Today** shows once the cursor leaves today. The
+row says how many hours are free on the weekdays left in this month, or on
+every weekday of a month ahead.
+
+The timeline layout puts a small month in its left column, under the next
+meeting: the cursor's month with a dot for every two meetings on a day (up
+to three), today filled and the day on the right outlined. A click on a
+date shows it on the right; its own `«` `‹` `›` `»` and **Today** move the
+same cursor.
+
+The drawer opens on the day unless `toggle` or `show` asks for the month
+(`"view":"month"`, `timetable toggle --month`, the clock's right-click). A
+`toggle` naming the other view while the drawer is open switches to it
+instead of closing.
+
+Days inside the agenda's window (`calendar.past_days` back to
+`calendar.future_days` ahead) come from the snapshot. For the rest the
+drawer sends `range` with the six-week span of the month it needs, on a
+thread of its own, and draws what it has until the answer comes ("reading"
+in the meantime). It keeps the last six answers and drops them, and the
+spans it asked for, when the calendar is read again or the config changes;
+a failed request is not repeated until then. An event in both is taken
+from the snapshot. Children are
 placed at fractions of the space they get (`canvas.rs`), so the day fills
 any width. Copy link uses the Wayland clipboard; the drawer stays
 resident, so the copy survives it closing.
@@ -363,7 +412,19 @@ request. Shapes follow Roundhouse's, Switchyard's and Tannoy's.
 {"cmd":"open","key":"<uid>@1794411000","dry_run":false}
 {"cmd":"refresh"}
 {"cmd":"focus","action":"start"}
+{"cmd":"range","from":1796018400,"to":1799647200}
 ```
+
+`toggle` and `show` take an optional `"view":"day"` or `"view":"month"`,
+passed on to the drawer in its `show` and `toggle` events.
+
+`range` expands the last read of the calendar for `[from, to)`, at most 100
+days, and replies with `events` (shaped as in the snapshot, own time
+marked). The daemon keeps the parsed feed in memory for this, never on
+disk; it copies the feed's handle and the config under the lock and expands
+without it. Before the first read (started from the cache) it answers with
+what the agenda holds. The last answer is kept so `open` can find an event
+from it.
 
 Replies are `{"ok":true}` with optional `snapshot`, `version`, `message`
 (what a command did) or `error`. A `board` subscription receives
@@ -428,7 +489,7 @@ Unix seconds. It never contains the address.
 | `drawer.width` | `0.6` | Panel width: a fraction of the monitor when 1 or less, else logical pixels |
 | `drawer.max_height` | `0.85` | Largest height as a fraction of the monitor |
 | `drawer.gap` | `8` | Gap between the bar and the panel |
-| `drawer.calendar_hint` | `"right-click the clock for the calendar"` | The footer's last words |
+| `drawer.calendar_hint` | `"right-click the clock for the month"` | The footer's last words |
 | `theme.from` | `"waybar"` | `waybar` or `none` |
 | `theme.accent` | none | Overrides the accent color |
 | `theme.font` | none | Overrides the font family |
@@ -448,6 +509,10 @@ The daemon rereads the config within 2 seconds of a change, and a change to
 | <kbd>f</kbd> | Start or stop a focus block |
 | <kbd>r</kbd> | Read the calendar now |
 | <kbd>v</kbd> | Switch the day between the strip and the timeline |
+| <kbd>m</kbd> | Switch between the day and the month |
 | <kbd>←</kbd> <kbd>→</kbd> | The day before, the day after |
+| <kbd>↑</kbd> <kbd>↓</kbd> | A week back, a week on |
+| <kbd>PgUp</kbd> <kbd>PgDn</kbd> | A month back, a month on (a year with <kbd>Shift</kbd>) |
+| <kbd>Enter</kbd> <kbd>Space</kbd> | In the month, open the outlined day |
 | <kbd>t</kbd> | Back to today |
 | <kbd>Esc</kbd> | Close |

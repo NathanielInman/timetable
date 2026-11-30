@@ -276,7 +276,7 @@ impl Default for DrawerConfig {
             width: 0.6,
             max_height: 0.85,
             gap: 8.0,
-            calendar_hint: "right-click the clock for the calendar".into(),
+            calendar_hint: "right-click the clock for the month".into(),
         }
     }
 }

@@ -3,7 +3,7 @@
 //! {...}}`, `{"event":"show",...}`), so a sibling can talk to any of them
 //! without a shared crate.
 
-use crate::model::Snapshot;
+use crate::model::{Event as CalEvent, Snapshot};
 use crate::Anchor;
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
@@ -27,6 +27,15 @@ pub enum FocusAction {
     Toggle,
 }
 
+/// Which view the drawer opens on: the day (the default) or the month.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum OpenView {
+    #[default]
+    Day,
+    Month,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Request {
@@ -38,12 +47,23 @@ pub enum Request {
     Toggle {
         #[serde(default)]
         anchor: Option<Anchor>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        view: Option<OpenView>,
     },
     Show {
         #[serde(default)]
         anchor: Option<Anchor>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        view: Option<OpenView>,
     },
     Hide,
+    /// Events from `from` to `to` (Unix seconds, at most 100 days apart),
+    /// expanded from the last read of the calendar: the month view pages
+    /// beyond the agenda's window with it.
+    Range {
+        from: i64,
+        to: i64,
+    },
     /// The drawer reports whether it is on screen.
     BoardVisible {
         visible: bool,
@@ -84,6 +104,9 @@ pub struct Reply {
     /// What a command did, for the CLI to print.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// A `range` request's events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events: Option<Vec<CalEvent>>,
 }
 
 impl Reply {
@@ -112,10 +135,14 @@ pub enum Event {
     Show {
         #[serde(default)]
         anchor: Option<Anchor>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        view: Option<OpenView>,
     },
     Toggle {
         #[serde(default)]
         anchor: Option<Anchor>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        view: Option<OpenView>,
     },
     Hide,
 }
@@ -173,7 +200,23 @@ mod tests {
     #[test]
     fn request_shapes() {
         let r: Request = serde_json::from_str(r#"{"cmd":"toggle"}"#).unwrap();
-        assert_eq!(r, Request::Toggle { anchor: None });
+        assert_eq!(
+            r,
+            Request::Toggle {
+                anchor: None,
+                view: None
+            }
+        );
+        let r: Request = serde_json::from_str(r#"{"cmd":"toggle","view":"month"}"#).unwrap();
+        assert_eq!(
+            r,
+            Request::Toggle {
+                anchor: None,
+                view: Some(OpenView::Month)
+            }
+        );
+        let s = serde_json::to_string(&Request::Range { from: 1, to: 2 }).unwrap();
+        assert_eq!(s, r#"{"cmd":"range","from":1,"to":2}"#);
         let s = serde_json::to_string(&Request::Subscribe { kind: SubKind::Bar }).unwrap();
         assert_eq!(s, r#"{"cmd":"subscribe","kind":"bar"}"#);
         let s = serde_json::to_string(&Request::Focus {
@@ -193,7 +236,13 @@ mod tests {
             r#"{"cmd":"show","anchor":{"monitor":"DP-2","edge":"bottom","x":2310,"y":1428,"width":2560,"height":1440,"reserved":[0,0,0,24],"center":false}}"#,
         )
         .unwrap();
-        assert!(matches!(r, Request::Show { anchor: Some(_) }));
+        assert!(matches!(
+            r,
+            Request::Show {
+                anchor: Some(_),
+                view: None
+            }
+        ));
     }
 
     #[test]

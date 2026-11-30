@@ -5,7 +5,7 @@ use std::io::Write;
 use std::time::{Duration, Instant};
 use timetable_core::config::Config;
 use timetable_core::model::{Snapshot, Source};
-use timetable_core::protocol::{FocusAction, Reply, Request, SubKind};
+use timetable_core::protocol::{FocusAction, OpenView, Reply, Request, SubKind};
 use timetable_core::text::countdown;
 use timetable_core::{agenda, expand, fetch, links, now_secs, paths};
 
@@ -14,8 +14,11 @@ timetable: your calendar in the waybar clock
 
 Usage:
   timetable bar                     the waybar module (prints JSON lines)
-  timetable toggle [--center]       open or close the drawer from the clicked clock
-  timetable show [--center] | hide  open or close the drawer
+  timetable toggle [--center] [--month]
+                                    open or close the drawer from the clicked clock;
+                                    --month opens it on the month
+  timetable show [--center] [--month] | hide
+                                    open or close the drawer
   timetable join [--dry-run]        switch to the meeting workspace and open the
                                     current or next meeting's link
   timetable calendar [--dry-run]    open today in Google Calendar
@@ -186,11 +189,12 @@ fn open(toggle: bool, args: &[String]) -> Result<i32> {
     let (cfg, _) = Config::load();
     // Ask the compositor first: the cursor is still on the clock.
     let anchor = bar_anchor::hypr::anchor(&cfg.bar.namespace, flag(args, "--center"));
+    let view = flag(args, "--month").then_some(OpenView::Month);
     ensure_daemon()?;
     send(&if toggle {
-        Request::Toggle { anchor }
+        Request::Toggle { anchor, view }
     } else {
-        Request::Show { anchor }
+        Request::Show { anchor, view }
     })?;
     Ok(0)
 }

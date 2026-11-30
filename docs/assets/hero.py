@@ -111,7 +111,7 @@ EVENTS = [  # day 0 is Tue Nov 10, day 1 Wed Nov 11
 DATES = {0: "Tue Nov 10", 1: "Wed Nov 11"}
 ZONES = [("CHICAGO", None, 0), ("EET", "+8h", 8), ("GMT", "+6h", 6)]  # Chicago is local, CST
 WORKSPACE, LEAD, MIN_GAP, FOCUS_MIN = "2", 2, 15, 5
-CALENDAR_HINT = "right-click the clock for gnome-calendar"
+CALENDAR_HINT = "right-click the clock for the month"
 
 
 @dataclass(frozen=True)
@@ -295,6 +295,17 @@ def _render(b, w=DRAWER_W):
     cw = advance(chip, 11) + 18
     sec.append(f'<rect x="{w - P - cw:.1f}" y="20" width="{cw:.1f}" height="19" rx="9.5" fill="{color}" fill-opacity=".15"/>')
     sec.append(svg_text(w - P - cw / 2, 33.5, chip, 11, color, 400 if state == "own" else 700, "middle"))
+    # The Day | Month switch beside the chip, on the day.
+    dw, mw = advance("Day", 12) + 22, advance("Month", 12) + 6 + advance("m", 9.5) + 8 + 22
+    sx = w - P - cw - 10 - (dw + mw + 6)
+    sec.append(f'<rect x="{sx:.1f}" y="16" width="{dw + mw + 6:.1f}" height="27" rx="9" fill="{WELL}" stroke="{TILE_LINE}"/>')
+    sec.append(f'<rect x="{sx + 2:.1f}" y="18" width="{dw:.1f}" height="23" rx="7" fill="{FROST}"/>')
+    sec.append(svg_text(sx + 2 + dw / 2, 33.5, "Day", 12, DARK, 700, "middle"))
+    mx = sx + 4 + dw + 11
+    sec.append(svg_text(mx, 33.5, "Month", 12, DIM, 700))
+    kx = mx + advance("Month", 12) + 6
+    sec.append(f'<rect x="{kx:.1f}" y="23" width="{advance("m", 9.5) + 6:.1f}" height="13" rx="3" fill="none" stroke="{DIM}" stroke-opacity=".6"/>')
+    sec.append(svg_text(kx + (advance("m", 9.5) + 6) / 2, 32.5, "m", 9.5, DIM, 400, "middle"))
     flush()
 
     # ---- zones: Chicago is local and purple; the others say how far ahead
@@ -511,7 +522,7 @@ def _render(b, w=DRAWER_W):
 
     # ---- the keys
     y += h + 12
-    foot = ("Esc close · j join · e edit · f focus · v view · ← → days · r refresh · " + CALENDAR_HINT)
+    foot = ("Esc close · j join · e edit · f focus · v view · m month · ← → days · r refresh · " + CALENDAR_HINT)
     lines = wrap(foot, int(iw / advance("x", 10.5)))
     for i, line in enumerate(lines):
         sec.append(svg_text(P, y + 11 + 14 * i, line, 10.5, DIM))

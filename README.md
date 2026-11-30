@@ -88,12 +88,26 @@ says what a block would
 be right now ("Free until 16:30: 88 min of focus, warned at 16:28") or
 counts down the one that is running.
 
+**Day | Month** in the header (or <kbd>m</kbd>) swaps the day for the
+month: six weeks, each day a tiny copy of the day strip with its free time,
+all-day events as ribbons across the days they cover, today filled and the
+next meeting amber. Point at a day for its events; click it (or
+<kbd>Enter</kbd>) to open it in the day view, and **Month** takes you back.
+**«** **‹** **›** **»** page a year or a month at a time, to any month, and
+**Today** comes back. Right-click the clock to open straight on the month.
+In the timeline layout a small month sits in the left column with the same
+buttons: a dot for every two meetings, a click shows that day on the right.
+
 <kbd>j</kbd> joins, <kbd>c</kbd> copies the link, <kbd>e</kbd> opens the
 card's event in Google Calendar, <kbd>f</kbd> starts or
-stops a focus block, <kbd>v</kbd> switches the day's view, <kbd>←</kbd>
-and <kbd>→</kbd> step through days and <kbd>t</kbd> comes back to today,
-<kbd>r</kbd>
-reads the calendar again, and <kbd>Esc</kbd> or a click outside closes it.
+stops a focus block, <kbd>v</kbd> switches the day's view, <kbd>m</kbd>
+switches between the day and the month, <kbd>←</kbd> and <kbd>→</kbd> move a
+day, <kbd>↑</kbd> and <kbd>↓</kbd> a week, <kbd>PgUp</kbd> and
+<kbd>PgDn</kbd> a month (a year with <kbd>Shift</kbd>), <kbd>Enter</kbd>
+opens the outlined day of the month, <kbd>t</kbd> comes back to today,
+<kbd>r</kbd> reads the calendar again, and <kbd>Esc</kbd> or a click outside
+closes it. One date is the cursor for both views: the day the day view
+shows is the day the month outlines.
 
 `timetable agenda` prints today in a terminal (`--days 3`, `--json`).
 
@@ -172,7 +186,7 @@ from `calendar.owner` for another feed.
   "exec": "~/.local/bin/timetable bar",
   "return-type": "json",
   "on-click": "~/.local/bin/timetable toggle",
-  "on-click-right": "gnome-calendar",
+  "on-click-right": "~/.local/bin/timetable toggle --month",
   "on-click-middle": "~/.local/bin/timetable join",
   "tooltip": true
 }
@@ -224,7 +238,7 @@ hl.bind(mod .. " + SHIFT + F", hl.dsp.exec_cmd("~/.local/bin/timetable focus tog
 | Command | What it does |
 |---|---|
 | `timetable bar` | The waybar module |
-| `timetable toggle`, `show`, `hide` | The drawer, from the clicked clock (`--center` to center it) |
+| `timetable toggle`, `show`, `hide` | The drawer, from the clicked clock (`--center` to center it, `--month` to open on the month; a `toggle --month` while the day is open switches to the month) |
 | `timetable join [--dry-run]` | Switch to `join.workspace` and open the current or next meeting's link; `--dry-run` only says which |
 | `timetable calendar [--dry-run]` | Open today in Google Calendar |
 | `timetable focus start`, `stop`, `toggle` | A focus block until just before the next event |
@@ -309,7 +323,7 @@ min_gap = 15           # shortest gap drawn as free, in minutes
 width = 0.6            # of the monitor; above 1 it is pixels (420)
 max_height = 0.85
 gap = 8
-calendar_hint = "right-click the clock for the calendar"   # the footer's last words
+calendar_hint = "right-click the clock for the month"   # the footer's last words
 
 [theme]
 from = "waybar"        # or "none" for the built-in theme
@@ -339,7 +353,9 @@ and the same `Anchor` JSON. None of them needs the others.
 The daemon wakes once a minute to redraw the clock, once a second only
 during a focus block, and every 5 minutes to read the calendar on a
 separate thread. Reading and expanding a 12 MB feed takes about 30 ms of
-CPU after the download. Nothing in the bar's path starts a process or
+CPU after the download. The parsed feed stays in memory so the month view
+can expand any month on request, off the bar's lock. Nothing in the bar's
+path starts a process or
 touches the network; `notify-send`, the opener and `url_command` run only
 when a reminder is due, you join or open an event, or the address is
 needed.

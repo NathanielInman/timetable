@@ -2,27 +2,31 @@
 //! current) meeting with Join and Copy link, the day with its free gaps and
 //! a now line, and the focus card. The day is a strip across the drawer
 //! with the rest of today listed under it, or a timeline beside the rest;
-//! a button and `v` switch between them.
+//! a button and `v` switch between them. The Day | Month switch (and `m`)
+//! swaps the day for the month: six weeks of days, each a tiny day strip,
+//! and a click on one opens it. One date is the cursor for both: the day
+//! the day view shows is the day the month outlines.
 
 use crate::anim::{Motion, Spring};
 use crate::canvas::{Axis, Canvas, Place};
 use crate::stage::Stage;
 use bar_anchor::Anchor;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, Utc, Weekday};
 use chrono_tz::Tz;
 use gtk::prelude::*;
 use gtk::{gdk, glib};
 use gtk4_layer_shell::{Edge as LsEdge, KeyboardMode, Layer, LayerShell};
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::collections::HashSet;
+use std::rc::{Rc, Weak};
 use std::time::Duration;
-use timetable_core::agenda::{self, State};
+use timetable_core::agenda::{self, Span, State};
 use timetable_core::config::Config;
-use timetable_core::expand::local_date;
+use timetable_core::expand::{self, local_date};
 use timetable_core::links;
 use timetable_core::model::{Answer, Event, Focus, Snapshot, Source};
 use timetable_core::paths;
-use timetable_core::protocol::{Event as BoardEvent, FocusAction, Request};
+use timetable_core::protocol::{Event as BoardEvent, FocusAction, OpenView, Request};
 use timetable_core::text::{ago, countdown, minutes};
 
 pub enum Msg {
@@ -31,6 +35,11 @@ pub enum Msg {
     Event(BoardEvent),
     /// A watched stylesheet or the config changed.
     Restyle,
+    /// The daemon's answer to a `range` request: `None` when it failed.
+    Range {
+        span: Span,
+        events: Option<Vec<Event>>,
+    },
 }
 
 // The strip, top to bottom: the now tag, the event lanes, the hour ticks.
@@ -40,6 +49,16 @@ const TICK_H: f64 = 14.0;
 // The timeline: its hour column, and the inset above and below the day.
 const HOURS_W: i32 = 40;
 const TL_PAD: f64 = 8.0;
+// A day in the month: its height, the band its all-day ribbons run in, and
+// the tiny strip along its foot.
+const CELL_H: i32 = 70;
+const RIB_Y: f64 = 25.0;
+const RIB_H: f64 = 15.0;
+const MINI_H: i32 = 12;
+/// How far the cursor may wander from today, either way.
+const MAX_DAYS: i64 = 36500;
+/// Months of expanded events the drawer keeps.
+const RANGES_KEPT: usize = 6;
 
 /// How the drawer shows the day.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -257,6 +276,61 @@ fn offset(tz: Tz, zone: Tz, now: i64) -> String {
     }
 }
 
+/// "TODAY", "TOMORROW", "THU DEC 17", "MON JAN 4 2027".
+fn day_title(day: NaiveDate, today: NaiveDate) -> String {
+    match day.signed_duration_since(today).num_days() {
+        0 => "TODAY".into(),
+        1 => "TOMORROW".into(),
+        -1 => "YESTERDAY".into(),
+        _ if day.year() == today.year() => day.format("%a %b %-d").to_string().to_uppercase(),
+        _ => day.format("%a %b %-d %Y").to_string().to_uppercase(),
+    }
+}
+
+/// `10h`, `6h 15m`, `45m`: free time in a month cell.
+fn short_minutes(m: i64) -> String {
+    match (m / 60, m % 60) {
+        (0, r) => format!("{r}m"),
+        (h, 0) => format!("{h}h"),
+        (h, r) => format!("{h}h {r}m"),
+    }
+}
+
+fn weekend(day: NaiveDate) -> bool {
+    matches!(day.weekday(), Weekday::Sat | Weekday::Sun)
+}
+
+/// A button whose label carries its key: `Month  m`.
+fn keyed_button(text: &str, key: &str, tip: &str) -> gtk::Button {
+    let b = gtk::Button::new();
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    row.append(&label(text, &[]));
+    let k = label(key, &["k"]);
+    k.set_valign(gtk::Align::Center);
+    row.append(&k);
+    b.set_child(Some(&row));
+    b.set_tooltip_text(Some(tip));
+    b.set_focus_on_click(false);
+    b
+}
+
+/// A row of small buttons styled like the day's.
+fn nav_box(buttons: &[&gtk::Button]) -> gtk::Box {
+    let b = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    b.add_css_class("btns");
+    b.add_css_class("view");
+    for x in buttons {
+        b.append(*x);
+    }
+    b
+}
+
+/// Events the daemon expanded for a span the agenda does not cover.
+struct Fetched {
+    span: Span,
+    events: Vec<Event>,
+}
+
 /// What a button does.
 type Action = Box<dyn Fn(&Rc<Drawer>)>;
 
@@ -267,6 +341,8 @@ struct ZoneTile {
 }
 
 pub struct Drawer {
+    me: RefCell<Weak<Drawer>>,
+    tx: async_channel::Sender<Msg>,
     window: gtk::ApplicationWindow,
     stage: Stage,
     spring: Spring,
@@ -295,12 +371,14 @@ pub struct Drawer {
     next_event: RefCell<Option<Event>>,
 
     view: Cell<View>,
-    /// Days from today the day view shows; back to 0 when the drawer
-    /// closes.
+    /// The day or the month.
+    mode: Cell<OpenView>,
+    day_btn: gtk::Button,
+    month_btn: gtk::Button,
+    /// The cursor, in days from today: the day the day view shows and the
+    /// month view outlines. Back to 0 when the drawer closes.
     offset: Cell<i64>,
     day_name: gtk::Label,
-    prev_btn: gtk::Button,
-    next_btn: gtk::Button,
     today_btn: gtk::Button,
     body: gtk::Box,
     cols: gtk::Box,
@@ -322,10 +400,32 @@ pub struct Drawer {
     focus_text: gtk::Label,
     focus_btn: gtk::Button,
     foot: gtk::Label,
+
+    month: gtk::Box,
+    month_name: gtk::Label,
+    month_aside: gtk::Label,
+    month_today: gtk::Button,
+    dow: gtk::Box,
+    weeks: gtk::Box,
+    month_sig: RefCell<String>,
+
+    mini: gtk::Box,
+    mini_name: gtk::Label,
+    mini_today: gtk::Button,
+    mini_grid: gtk::Grid,
+    mini_sig: RefCell<String>,
+    /// Navigation buttons and the steps they take: days, then months.
+    steps: Vec<(gtk::Button, i64, i32)>,
+
+    /// Months the daemon expanded, newest last, and the spans asked for.
+    /// Both are dropped when the calendar is read again.
+    ranges: RefCell<Vec<Fetched>>,
+    asked: RefCell<Vec<Span>>,
+    ranges_for: Cell<Option<f64>>,
 }
 
 impl Drawer {
-    pub fn new(app: &gtk::Application) -> Rc<Drawer> {
+    pub fn new(app: &gtk::Application, tx: async_channel::Sender<Msg>) -> Rc<Drawer> {
         let (cfg, _) = Config::load();
         let window = gtk::ApplicationWindow::new(app);
         window.add_css_class("timetable");
@@ -339,6 +439,17 @@ impl Drawer {
         }
         window.set_exclusive_zone(0);
         window.set_keyboard_mode(KeyboardMode::Exclusive);
+        // Without layer-shell (an X11 session) nothing stretches the window
+        // over the monitor: size it to the first one instead.
+        if !gtk4_layer_shell::is_supported() {
+            if let Some(m) = gdk::Display::default()
+                .and_then(|d| d.monitors().item(0))
+                .and_downcast::<gdk::Monitor>()
+            {
+                let g = m.geometry();
+                window.set_default_size(g.width(), g.height());
+            }
+        }
 
         // ---- header
         let lamp = label("\u{25cf}", &["lamp", "free"]);
@@ -352,9 +463,17 @@ impl Drawer {
         who.set_hexpand(true);
         let chip = label("free", &["chip", "free"]);
         chip.set_valign(gtk::Align::Center);
+        let day_btn = keyed_button("Day", "m", "Show the day (m)");
+        let month_btn = keyed_button("Month", "m", "Show the month (m)");
+        let seg = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        seg.add_css_class("seg");
+        seg.set_valign(gtk::Align::Center);
+        seg.append(&day_btn);
+        seg.append(&month_btn);
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         header.append(&lamp);
         header.append(&who);
+        header.append(&seg);
         header.append(&chip);
 
         let allday = label("", &["allday"]);
@@ -470,6 +589,67 @@ impl Drawer {
         let foot = label("", &["foot"]);
         foot.set_wrap(true);
 
+        // ---- the month
+        let m_prev_year = button("\u{ab}", "The year before (Shift+PgUp)");
+        let m_prev = button("\u{2039}", "The month before (PgUp)");
+        let m_next = button("\u{203a}", "The month after (PgDn)");
+        let m_next_year = button("\u{bb}", "The year after (Shift+PgDn)");
+        let month_today = button("Today", "Back to today (t)");
+        let month_name = label("", &["t-label", "month-name"]);
+        month_name.set_valign(gtk::Align::Center);
+        let month_aside = label("", &["t-label", "free-left"]);
+        month_aside.set_valign(gtk::Align::Center);
+        month_aside.set_hexpand(true);
+        month_aside.set_xalign(1.0);
+        let mrow = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        mrow.append(&nav_box(&[&m_prev_year, &m_prev, &m_next, &m_next_year]));
+        mrow.append(&month_name);
+        mrow.append(&nav_box(&[&month_today]));
+        mrow.append(&month_aside);
+        let dow = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        dow.set_homogeneous(true);
+        let weeks = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let month = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        month.add_css_class("month");
+        month.append(&mrow);
+        month.append(&dow);
+        month.append(&weeks);
+
+        // ---- the mini month (the timeline's left column)
+        let n_prev_year = button("\u{ab}", "The year before (Shift+PgUp)");
+        let n_prev = button("\u{2039}", "The month before (PgUp)");
+        let n_next = button("\u{203a}", "The month after (PgDn)");
+        let n_next_year = button("\u{bb}", "The year after (Shift+PgDn)");
+        let mini_today = button("Today", "Back to today (t)");
+        let mini_name = label("", &["t-label"]);
+        mini_name.set_hexpand(true);
+        mini_name.set_valign(gtk::Align::Center);
+        let nrow = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        nrow.append(&mini_name);
+        nrow.append(&nav_box(&[&mini_today]));
+        nrow.append(&nav_box(&[&n_prev_year, &n_prev, &n_next, &n_next_year]));
+        let mini_grid = gtk::Grid::new();
+        mini_grid.set_column_homogeneous(true);
+        mini_grid.set_row_spacing(1);
+        mini_grid.set_column_spacing(1);
+        mini_grid.add_css_class("mm");
+        let mini = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        mini.add_css_class("card");
+        mini.append(&nrow);
+        mini.append(&mini_grid);
+        let steps = vec![
+            (prev_btn.clone(), -1, 0),
+            (next_btn.clone(), 1, 0),
+            (m_prev_year, 0, -12),
+            (m_prev, 0, -1),
+            (m_next, 0, 1),
+            (m_next_year, 0, 12),
+            (n_prev_year, 0, -12),
+            (n_prev, 0, -1),
+            (n_next, 0, 1),
+            (n_next_year, 0, 12),
+        ];
+
         // The strip view stacks everything in `body`; the timeline view
         // puts the day in the right column of `cols`. `apply_view` moves
         // the parts between them.
@@ -500,6 +680,8 @@ impl Drawer {
         window.set_child(Some(&stage));
 
         let d = Rc::new(Drawer {
+            me: RefCell::new(Weak::new()),
+            tx,
             window,
             stage,
             spring,
@@ -524,10 +706,11 @@ impl Drawer {
             copy_btn,
             next_event: RefCell::new(None),
             view: Cell::new(View::load()),
+            mode: Cell::new(OpenView::Day),
+            day_btn,
+            month_btn,
             offset: Cell::new(0),
             day_name: tl,
-            prev_btn,
-            next_btn,
             today_btn,
             body,
             cols,
@@ -548,43 +731,69 @@ impl Drawer {
             focus_text,
             focus_btn,
             foot,
+            month,
+            month_name,
+            month_aside,
+            month_today,
+            dow,
+            weeks,
+            month_sig: RefCell::new(String::new()),
+            mini,
+            mini_name,
+            mini_today,
+            mini_grid,
+            mini_sig: RefCell::new(String::new()),
+            steps,
+            ranges: RefCell::new(vec![]),
+            asked: RefCell::new(vec![]),
+            ranges_for: Cell::new(None),
         });
+        *d.me.borrow_mut() = Rc::downgrade(&d);
         d.apply_view();
         d.connect();
         d
     }
 
-    /// Puts the parts where the current view wants them.
+    /// Puts the parts where the current mode and view want them.
     fn apply_view(&self) {
         let view = self.view.get();
-        let parts: [gtk::Widget; 4] = [
+        let mode = self.mode.get();
+        let parts: [gtk::Widget; 6] = [
             self.zones.clone().upcast(),
             self.next_card.clone().upcast(),
             self.today.clone().upcast(),
             self.focus_card.clone().upcast(),
+            self.month.clone().upcast(),
+            self.mini.clone().upcast(),
         ];
         for w in &parts {
             if let Some(p) = w.parent().and_downcast::<gtk::Box>() {
                 p.remove(w);
             }
         }
-        let [zones, next, today, focus] = &parts;
-        match view {
-            View::Strip => {
-                for w in &parts {
+        let [zones, next, today, focus, month, mini] = &parts;
+        match (mode, view) {
+            (OpenView::Month, _) => {
+                self.body.append(next);
+                self.body.append(month);
+            }
+            (OpenView::Day, View::Strip) => {
+                for w in [zones, next, today, focus] {
                     self.body.append(w);
                 }
             }
-            View::Timeline => {
+            (OpenView::Day, View::Timeline) => {
                 self.left.append(zones);
                 self.left.append(next);
+                self.left.append(mini);
                 self.left.append(focus);
                 self.right.append(today);
             }
         }
+        let flat = mode == OpenView::Month || view == View::Strip;
+        self.body.set_visible(flat);
+        self.cols.set_visible(!flat);
         let strip = view == View::Strip;
-        self.body.set_visible(strip);
-        self.cols.set_visible(!strip);
         self.strip.set_visible(strip);
         self.rows.set_visible(strip);
         self.timeline.set_visible(!strip);
@@ -594,22 +803,153 @@ impl Drawer {
         };
         self.view_btn.set_label(text);
         self.view_btn.set_tooltip_text(Some(tip));
-        self.day_sig.borrow_mut().clear();
+        let (on, off) = match mode {
+            OpenView::Day => (&self.day_btn, &self.month_btn),
+            OpenView::Month => (&self.month_btn, &self.day_btn),
+        };
+        on.add_css_class("on");
+        off.remove_css_class("on");
+        self.clear_sigs();
     }
 
-    /// Moves the day view by `by` days, within the agenda's window.
-    fn step_day(&self, by: i64) {
-        let cal = &self.cfg.borrow().calendar;
-        let (lo, hi) = (-(cal.past_days as i64), cal.future_days as i64 - 1);
-        let to = (self.offset.get() + by).clamp(lo, hi);
+    fn clear_sigs(&self) {
+        self.day_sig.borrow_mut().clear();
+        self.month_sig.borrow_mut().clear();
+        self.mini_sig.borrow_mut().clear();
+    }
+
+    fn today_date(&self) -> NaiveDate {
+        local_date(timetable_core::now_secs(), self.cfg.borrow().local_zone())
+    }
+
+    /// The day the cursor is on.
+    fn cursor(&self) -> NaiveDate {
+        let today = self.today_date();
+        today
+            .checked_add_signed(chrono::Duration::days(self.offset.get()))
+            .unwrap_or(today)
+    }
+
+    /// Moves the cursor to `day`, in whichever mode is showing.
+    fn go_to(&self, day: NaiveDate) {
+        let to = day
+            .signed_duration_since(self.today_date())
+            .num_days()
+            .clamp(-MAX_DAYS, MAX_DAYS);
         if to == self.offset.get() {
             return;
         }
         self.offset.set(to);
-        self.day_sig.borrow_mut().clear();
+        self.clear_sigs();
         if self.visible.get() {
             self.render();
         }
+    }
+
+    /// Moves the cursor by `by` days.
+    fn step_day(&self, by: i64) {
+        let c = self.cursor();
+        self.go_to(
+            c.checked_add_signed(chrono::Duration::days(by))
+                .unwrap_or(c),
+        );
+    }
+
+    /// Moves the cursor by whole months (12 for a year).
+    fn step_month(&self, by: i32) {
+        self.go_to(agenda::add_months(self.cursor(), by));
+    }
+
+    fn set_mode(&self, mode: OpenView) {
+        if self.mode.replace(mode) == mode {
+            return;
+        }
+        self.apply_view();
+        if self.visible.get() {
+            self.render();
+        }
+    }
+
+    fn toggle_mode(&self) {
+        self.set_mode(match self.mode.get() {
+            OpenView::Day => OpenView::Month,
+            OpenView::Month => OpenView::Day,
+        });
+    }
+
+    /// Opens `day` in the day view.
+    fn open_day(&self, day: NaiveDate) {
+        self.go_to(day);
+        self.set_mode(OpenView::Day);
+    }
+
+    /// Events overlapping `span`: the snapshot's inside the agenda's window,
+    /// joined by those the daemon expanded for the month holding `month`
+    /// outside it. `false` while that month is still on its way.
+    fn events_in(&self, s: &Snapshot, span: Span, month: NaiveDate) -> (Vec<Event>, bool) {
+        let (window, grid) = {
+            let cfg = self.cfg.borrow();
+            let zone = cfg.local_zone();
+            (
+                expand::window(
+                    timetable_core::now_secs(),
+                    zone,
+                    cfg.calendar.past_days,
+                    cfg.calendar.future_days,
+                ),
+                agenda::grid_span(month, cfg.week_start(), zone),
+            )
+        };
+        let over = |e: &Event| e.start < span.1 && e.end.max(e.start + 1) > span.0;
+        let mut out: Vec<Event> = s.events.iter().filter(|e| over(e)).cloned().collect();
+        if s.source == Source::None || (span.0 >= window.0 && span.1 <= window.1) {
+            return (out, true);
+        }
+        let ranges = self.ranges.borrow();
+        let Some(r) = ranges
+            .iter()
+            .find(|r| r.span.0 <= span.0 && span.1 <= r.span.1)
+        else {
+            drop(ranges);
+            self.ask(grid);
+            return (out, false);
+        };
+        // The same event from both: the snapshot's copy is the fresher.
+        let have: HashSet<String> = out.iter().map(|e| e.key()).collect();
+        out.extend(
+            r.events
+                .iter()
+                .filter(|e| over(e) && !have.contains(&e.key()))
+                .cloned(),
+        );
+        out.sort_by_key(|e| (e.start, e.end));
+        (out, true)
+    }
+
+    /// Asks the daemon to expand a span, once, on a thread of its own.
+    fn ask(&self, span: Span) {
+        if self.asked.borrow().contains(&span) {
+            return;
+        }
+        self.asked.borrow_mut().push(span);
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let events = timetable_core::protocol::request(&Request::Range {
+                from: span.0,
+                to: span.1,
+            })
+            .ok()
+            .filter(|r| r.ok)
+            .and_then(|r| r.events);
+            let _ = tx.send_blocking(Msg::Range { span, events });
+        });
+    }
+
+    /// Forgets expanded months: the calendar was read again or the config
+    /// changed.
+    fn drop_ranges(&self) {
+        self.ranges.borrow_mut().clear();
+        self.asked.borrow_mut().clear();
     }
 
     fn toggle_view(&self) {
@@ -657,9 +997,24 @@ impl Drawer {
             t.add_controller(click);
         }
         bind(&self.view_btn, Box::new(|d| d.toggle_view()));
-        bind(&self.prev_btn, Box::new(|d| d.step_day(-1)));
-        bind(&self.next_btn, Box::new(|d| d.step_day(1)));
-        bind(&self.today_btn, Box::new(|d| d.step_day(-d.offset.get())));
+        for (b, days, months) in &self.steps {
+            let (days, months) = (*days, *months);
+            bind(
+                b,
+                Box::new(move |d| {
+                    if months != 0 {
+                        d.step_month(months);
+                    } else {
+                        d.step_day(days);
+                    }
+                }),
+            );
+        }
+        for b in [&self.today_btn, &self.month_today, &self.mini_today] {
+            bind(b, Box::new(|d| d.go_to(d.today_date())));
+        }
+        bind(&self.day_btn, Box::new(|d| d.set_mode(OpenView::Day)));
+        bind(&self.month_btn, Box::new(|d| d.set_mode(OpenView::Month)));
         bind(
             &self.focus_btn,
             Box::new(|_| {
@@ -670,12 +1025,14 @@ impl Drawer {
         );
         {
             let keys = gtk::EventControllerKey::new();
+            // Before any focused button: Enter and Space belong to the month.
+            keys.set_propagation_phase(gtk::PropagationPhase::Capture);
             let w = Rc::downgrade(self);
-            keys.connect_key_pressed(move |_, key, _, _| {
+            keys.connect_key_pressed(move |_, key, _, mods| {
                 let Some(d) = w.upgrade() else {
                     return glib::Propagation::Proceed;
                 };
-                d.key(key)
+                d.key(key, mods)
             });
             self.window.add_controller(keys);
         }
@@ -696,18 +1053,41 @@ impl Drawer {
         match msg {
             Msg::OtherDrawerOpened => self.hide(),
             Msg::Event(BoardEvent::Snapshot { snapshot }) => {
+                if self.ranges_for.replace(snapshot.fetched_at) != snapshot.fetched_at {
+                    self.drop_ranges();
+                }
                 *self.snap.borrow_mut() = Some(*snapshot);
-                self.day_sig.borrow_mut().clear();
+                self.clear_sigs();
                 if self.visible.get() {
                     self.render();
                 }
             }
-            Msg::Event(BoardEvent::Show { anchor }) => self.show(anchor),
-            Msg::Event(BoardEvent::Toggle { anchor }) => {
-                if self.visible.get() {
-                    self.hide();
+            Msg::Event(BoardEvent::Show { anchor, view }) => self.show(anchor, view),
+            Msg::Event(BoardEvent::Toggle { anchor, view }) => {
+                if !self.visible.get() {
+                    self.show(anchor, view);
                 } else {
-                    self.show(anchor);
+                    match view {
+                        // Right-click on the clock while the day is open:
+                        // the month, not a close.
+                        Some(v) if v != self.mode.get() => self.set_mode(v),
+                        _ => self.hide(),
+                    }
+                }
+            }
+            Msg::Range { span, events } => {
+                // A failed request stays asked: it is tried again after the
+                // next read, not in a loop.
+                if let Some(events) = events {
+                    let mut r = self.ranges.borrow_mut();
+                    r.retain(|f| f.span != span);
+                    r.push(Fetched { span, events });
+                    let extra = r.len().saturating_sub(RANGES_KEPT);
+                    r.drain(..extra);
+                }
+                self.clear_sigs();
+                if self.visible.get() {
+                    self.render();
                 }
             }
             Msg::Event(BoardEvent::Hide) => self.hide(),
@@ -717,8 +1097,9 @@ impl Drawer {
                 self.stage
                     .set_geometry(cfg.drawer.width, cfg.drawer.max_height, cfg.drawer.gap);
                 *self.cfg.borrow_mut() = cfg;
+                self.drop_ranges();
                 self.zones_sig.borrow_mut().clear();
-                self.day_sig.borrow_mut().clear();
+                self.clear_sigs();
                 if self.visible.get() {
                     self.render();
                 }
@@ -726,9 +1107,24 @@ impl Drawer {
         }
     }
 
-    fn key(self: &Rc<Self>, key: gdk::Key) -> glib::Propagation {
+    fn key(self: &Rc<Self>, key: gdk::Key, mods: gdk::ModifierType) -> glib::Propagation {
+        let months = if mods.contains(gdk::ModifierType::SHIFT_MASK) {
+            12
+        } else {
+            1
+        };
         match key {
             gdk::Key::Escape => self.hide(),
+            gdk::Key::m => self.toggle_mode(),
+            gdk::Key::Up => self.step_day(-7),
+            gdk::Key::Down => self.step_day(7),
+            gdk::Key::Page_Up => self.step_month(-months),
+            gdk::Key::Page_Down => self.step_month(months),
+            gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::space
+                if self.mode.get() == OpenView::Month =>
+            {
+                self.set_mode(OpenView::Day)
+            }
             gdk::Key::j => self.join(),
             gdk::Key::c => self.copy(),
             gdk::Key::e => self.edit(),
@@ -739,19 +1135,28 @@ impl Drawer {
             gdk::Key::v => self.toggle_view(),
             gdk::Key::Left => self.step_day(-1),
             gdk::Key::Right => self.step_day(1),
-            gdk::Key::t => self.step_day(-self.offset.get()),
+            gdk::Key::t => self.go_to(self.today_date()),
             _ => return glib::Propagation::Proceed,
         }
         glib::Propagation::Stop
     }
 
-    fn show(self: &Rc<Self>, anchor: Option<Anchor>) {
+    fn show(self: &Rc<Self>, anchor: Option<Anchor>, view: Option<OpenView>) {
         if let Some(name) = anchor.as_ref().and_then(|a| a.monitor.clone()) {
             if let Some(m) = find_monitor(&name) {
                 self.window.set_monitor(Some(&m));
             }
         }
         self.stage.set_anchor(anchor);
+        // A fresh open starts on the day unless the month was asked for.
+        let want = match (self.visible.get(), view) {
+            (_, Some(v)) => v,
+            (false, None) => OpenView::Day,
+            (true, None) => self.mode.get(),
+        };
+        if self.mode.replace(want) != want {
+            self.apply_view();
+        }
         let was_visible = self.visible.replace(true);
         self.render();
         self.window.set_visible(true);
@@ -769,7 +1174,7 @@ impl Drawer {
         }
         // A look at another day is brief: the next open is today again.
         self.offset.set(0);
-        self.day_sig.borrow_mut().clear();
+        self.clear_sigs();
         let w = Rc::downgrade(self);
         self.spring.play_out(move || {
             if let Some(d) = w.upgrade() {
@@ -850,12 +1255,25 @@ impl Drawer {
         );
         self.render_header(s, &st, zone, now);
         self.render_next(s, &st, zone, now);
-        self.render_day(s, &cfg, zone, now);
-        self.render_focus(s, &cfg, zone, now);
-        self.foot.set_label(&format!(
-            "Esc close \u{b7} j join \u{b7} e edit \u{b7} f focus \u{b7} v view \u{b7} \u{2190} \u{2192} days \u{b7} r refresh \u{b7} {}",
-            cfg.drawer.calendar_hint
-        ));
+        match self.mode.get() {
+            OpenView::Month => {
+                self.render_month(s, &cfg, zone, now);
+                self.foot.set_label(
+                    "Esc close \u{b7} arrows move \u{b7} Enter opens the day \u{b7} PgUp PgDn months \u{b7} Shift+PgUp PgDn years \u{b7} t today \u{b7} m the day",
+                );
+            }
+            OpenView::Day => {
+                self.render_day(s, &cfg, zone, now);
+                self.render_focus(s, &cfg, zone, now);
+                if self.view.get() == View::Timeline {
+                    self.render_mini(s, &cfg, zone, now);
+                }
+                self.foot.set_label(&format!(
+                    "Esc close \u{b7} j join \u{b7} e edit \u{b7} f focus \u{b7} v view \u{b7} m month \u{b7} \u{2190} \u{2192} days \u{b7} r refresh \u{b7} {}",
+                    cfg.drawer.calendar_hint
+                ));
+            }
+        }
     }
 
     fn render_header(&self, s: &Snapshot, st: &agenda::Status, zone: Tz, now: i64) {
@@ -1082,7 +1500,13 @@ impl Drawer {
         let day = today
             .checked_add_signed(chrono::Duration::days(offset))
             .unwrap_or(today);
-        let on_day = agenda::on_day(&s.events, day, zone);
+        let midnight = timetable_core::expand::midnight(day, zone);
+        let after = day
+            .succ_opt()
+            .map(|d| timetable_core::expand::midnight(d, zone))
+            .unwrap_or(midnight + 86400);
+        let (events, ready) = self.events_in(s, (midnight, after), day);
+        let on_day = agenda::on_day(&events, day, zone);
         let all_day: Vec<&str> = on_day
             .iter()
             .filter(|e| e.all_day)
@@ -1095,13 +1519,12 @@ impl Drawer {
             s0 = s0.min(e.start - e.start.rem_euclid(3600));
             s1 = s1.max(e.end + (3600 - e.end.rem_euclid(3600)) % 3600);
         }
-        let midnight = timetable_core::expand::midnight(day, zone);
         s0 = s0.max(midnight);
-        s1 = s1.min(midnight + 86400).max(s0 + 3600);
+        s1 = s1.min(after).max(s0 + 3600);
         let view = self.view.get();
         let minute = now / 60;
         let sig = format!(
-            "{view:?}|{offset}|{minute}|{s0}|{s1}|{:?}|{}",
+            "{view:?}|{offset}|{minute}|{s0}|{s1}|{:?}|{}|{ready}",
             s.focus,
             timed.len()
         );
@@ -1109,24 +1532,14 @@ impl Drawer {
             return;
         }
         *self.day_sig.borrow_mut() = sig;
-        let cal = &cfg.calendar;
-        self.prev_btn
-            .set_sensitive(offset > -(cal.past_days as i64));
-        self.next_btn
-            .set_sensitive(offset < cal.future_days as i64 - 1);
         self.today_btn
             .parent()
             .inspect(|p| p.set_visible(offset != 0));
-        self.day_name.set_label(&match offset {
-            0 => "TODAY".to_string(),
-            1 => "TOMORROW".into(),
-            -1 => "YESTERDAY".into(),
-            _ => day.format("%a %b %-d").to_string().to_uppercase(),
-        });
+        self.day_name.set_label(&day_title(day, today));
         // Free time from now on: your own time counts, and a day gone by
         // has none left.
         let ahead = (now.max(s0), s1.max(now));
-        let free = agenda::gaps(&s.events, ahead, cfg.day.min_gap)
+        let free = agenda::gaps(&events, ahead, cfg.day.min_gap)
             .iter()
             .map(|(a, b)| (b - a) / 60)
             .sum::<i64>();
@@ -1143,7 +1556,7 @@ impl Drawer {
             zone,
             timed: &timed,
             lanes: agenda::lanes(&timed),
-            gaps: agenda::empty_gaps(&s.events, ahead, cfg.day.min_gap),
+            gaps: agenda::empty_gaps(&events, ahead, cfg.day.min_gap),
             next: agenda::upcoming(&s.events, now).map(|e| e.key()),
             focus: s.focus.filter(|f| f.running(now)),
         };
@@ -1219,12 +1632,18 @@ impl Drawer {
             editable(&row, e.key());
             self.rows.append(&row);
         }
-        if timed.is_empty() {
+        if timed.is_empty() && !ready {
+            self.rows.append(&label(
+                "Reading that day from the calendar\u{2026}",
+                &["dim"],
+            ));
+        } else if timed.is_empty() {
             let when = match offset {
                 0 => "today".to_string(),
                 1 => "tomorrow".into(),
                 -1 => "yesterday".into(),
-                _ => day.format("on %A").to_string(),
+                2..=6 => day.format("on %A").to_string(),
+                _ => day.format("on %a %b %-d").to_string(),
             };
             self.rows.append(&label(
                 &format!("Nothing on the calendar {when}."),
@@ -1424,6 +1843,347 @@ impl Drawer {
                     y: Axis::centered(y(d.now)),
                 },
             );
+        }
+    }
+
+    /// A click on `w` opens `day` in the day view.
+    fn opens_day(&self, w: &impl IsA<gtk::Widget>, day: NaiveDate) {
+        w.set_cursor_from_name(Some("pointer"));
+        let click = gtk::GestureClick::new();
+        let me = self.me.borrow().clone();
+        click.connect_released(move |g, _, _, _| {
+            g.set_state(gtk::EventSequenceState::Claimed);
+            if let Some(d) = me.upgrade() {
+                d.open_day(day);
+            }
+        });
+        w.add_controller(click);
+    }
+
+    /// A click on `w` moves the cursor to `day` and stays in the view.
+    fn moves_to(&self, w: &impl IsA<gtk::Widget>, day: NaiveDate) {
+        w.set_cursor_from_name(Some("pointer"));
+        let click = gtk::GestureClick::new();
+        let me = self.me.borrow().clone();
+        click.connect_released(move |g, _, _, _| {
+            g.set_state(gtk::EventSequenceState::Claimed);
+            if let Some(d) = me.upgrade() {
+                d.go_to(day);
+            }
+        });
+        w.add_controller(click);
+    }
+
+    /// Six weeks around the cursor's month, each day a tiny day strip with
+    /// its free time, all-day events as ribbons across the days they cover.
+    fn render_month(&self, s: &Snapshot, cfg: &Config, zone: Tz, now: i64) {
+        let today = local_date(now, zone);
+        let cur = self.cursor();
+        let ws = cfg.week_start();
+        let days = agenda::month_grid(cur, ws);
+        let span = agenda::grid_span(cur, ws, zone);
+        let (events, ready) = self.events_in(s, span, cur);
+        let sig = format!("{cur}|{today}|{}|{ready}|{}|{ws:?}", now / 60, events.len());
+        if *self.month_sig.borrow() == sig {
+            return;
+        }
+        *self.month_sig.borrow_mut() = sig;
+
+        self.month_name
+            .set_label(&cur.format("%B %Y").to_string().to_uppercase());
+        self.month_today.set_visible(cur != today);
+        // Free time left on this month's weekdays, or all of a month ahead.
+        let this_month = (cur.year(), cur.month()) == (today.year(), today.month());
+        let ahead = (cur.year(), cur.month()) > (today.year(), today.month());
+        let free: i64 = days
+            .iter()
+            .filter(|d| d.month() == cur.month() && **d >= today && !weekend(**d))
+            .map(|d| {
+                agenda::free_minutes(
+                    &events,
+                    agenda::day_span(*d, cfg, zone),
+                    now,
+                    cfg.day.min_gap,
+                )
+            })
+            .sum();
+        self.month_aside
+            .set_label(&match (ready, this_month, ahead) {
+                (false, _, _) => "READING\u{2026}".to_string(),
+                (true, true, _) => format!("{}H FREE LEFT ON WEEKDAYS", free / 60),
+                (true, _, true) => format!("{}H FREE ON WEEKDAYS", free / 60),
+                _ => String::new(),
+            });
+
+        while let Some(c) = self.dow.first_child() {
+            self.dow.remove(&c);
+        }
+        for d in days.iter().take(7) {
+            let l = label(&d.format("%a").to_string().to_uppercase(), &["dow"]);
+            if weekend(*d) {
+                l.add_css_class("we");
+            }
+            self.dow.append(&l);
+        }
+
+        while let Some(c) = self.weeks.first_child() {
+            self.weeks.remove(&c);
+        }
+        let next = agenda::upcoming(&s.events, now).map(|e| e.key());
+        for week in days.chunks(7) {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            row.set_homogeneous(true);
+            for &day in week {
+                row.append(&self.month_cell(
+                    &events,
+                    day,
+                    cur,
+                    today,
+                    now,
+                    next.as_deref(),
+                    cfg,
+                    zone,
+                ));
+            }
+            let ribbons = Canvas::new();
+            ribbons.set_can_target(false);
+            self.ribbons(&ribbons, &events, week, zone);
+            let o = gtk::Overlay::new();
+            o.set_child(Some(&row));
+            o.add_overlay(&ribbons);
+            self.weeks.append(&o);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn month_cell(
+        &self,
+        events: &[Event],
+        day: NaiveDate,
+        cur: NaiveDate,
+        today: NaiveDate,
+        now: i64,
+        next: Option<&str>,
+        cfg: &Config,
+        zone: Tz,
+    ) -> gtk::Box {
+        let cell = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        cell.add_css_class("cell");
+        cell.set_size_request(-1, CELL_H);
+        for (on, class) in [
+            (weekend(day), "we"),
+            (day.month() != cur.month(), "out"),
+            (day < today, "past"),
+            (day == today, "today"),
+            (day == cur, "sel"),
+        ] {
+            if on {
+                cell.add_css_class(class);
+            }
+        }
+        let on_day = agenda::on_day(events, day, zone);
+        let timed: Vec<&Event> = on_day.iter().copied().filter(|e| !e.all_day).collect();
+        let span = agenda::day_span(day, cfg, zone);
+
+        let top = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        let num = label(&day.day().to_string(), &["num"]);
+        num.set_valign(gtk::Align::Start);
+        top.append(&num);
+        let free = label("", &["free"]);
+        free.set_hexpand(true);
+        free.set_xalign(1.0);
+        if day >= today && (!weekend(day) || !timed.is_empty()) {
+            let m = agenda::free_minutes(events, span, now, cfg.day.min_gap);
+            free.set_label(&short_minutes(m));
+        }
+        top.append(&free);
+        cell.append(&top);
+        let gap = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        gap.set_vexpand(true);
+        cell.append(&gap);
+
+        let mini = Canvas::new();
+        mini.add_css_class("mini");
+        mini.set_size_request(-1, MINI_H);
+        let f = |t: i64| ((t - span.0) as f64 / (span.1 - span.0) as f64).clamp(0.0, 1.0);
+        for e in &timed {
+            let (a, b) = (e.start.max(span.0), e.end.min(span.1));
+            if b <= a {
+                continue;
+            }
+            let blk = rule(-1, -1, "blk");
+            for (on, class) in [
+                (e.own, "own"),
+                (e.answer == Answer::Maybe, "maybe"),
+                (e.answer == Answer::Unanswered, "unanswered"),
+                (e.end <= now, "past"),
+                (next == Some(e.key().as_str()), "next"),
+            ] {
+                if on {
+                    blk.add_css_class(class);
+                }
+            }
+            mini.put(
+                &blk,
+                Place {
+                    x: Axis::Span {
+                        from: f(a),
+                        to: f(b),
+                        inset: (0.0, 1.0),
+                    },
+                    y: Axis::Px {
+                        pos: 2.0,
+                        size: (MINI_H - 4) as f64,
+                    },
+                },
+            );
+        }
+        if day == today && now > span.0 && now < span.1 {
+            mini.put(
+                &rule(2, -1, "nowline"),
+                Place {
+                    x: Axis::centered(f(now)),
+                    y: Axis::span(0.0, 1.0, 0.0),
+                },
+            );
+        }
+        cell.append(&mini);
+
+        // What a glance needs, without a click.
+        let mut tip = vec![day.format("%A %B %-d").to_string()];
+        for e in &on_day {
+            tip.push(if e.all_day {
+                format!("all day  {}", e.title_or_default())
+            } else {
+                format!(
+                    "{} to {}  {}",
+                    hhmm(e.start, zone),
+                    hhmm(e.end, zone),
+                    e.title_or_default()
+                )
+            });
+        }
+        if on_day.is_empty() {
+            tip.push("Nothing on the calendar".into());
+        }
+        tip.push("Click to open the day (Enter)".into());
+        cell.set_tooltip_text(Some(&tip.join("\n")));
+        self.opens_day(&cell, day);
+        cell
+    }
+
+    /// All-day events across a week row: a ribbon per event, two lanes,
+    /// squared off where it carries on into the next or the last week.
+    fn ribbons(&self, c: &Canvas, events: &[Event], week: &[NaiveDate], zone: Tz) {
+        let (first, last) = (week[0], week[week.len() - 1]);
+        let mut lanes: Vec<NaiveDate> = vec![];
+        for e in events.iter().filter(|e| e.all_day) {
+            let a = local_date(e.start, zone);
+            let b = local_date(e.end.max(e.start + 1) - 1, zone);
+            if b < first || a > last {
+                continue;
+            }
+            let (from, to) = (a.max(first), b.min(last));
+            // The first lane free by this ribbon's start.
+            let lane = match lanes.iter().position(|end| *end < from) {
+                Some(i) => {
+                    lanes[i] = to;
+                    i
+                }
+                None => {
+                    lanes.push(to);
+                    lanes.len() - 1
+                }
+            };
+            if lane >= 2 {
+                continue;
+            }
+            let col = |d: NaiveDate| d.signed_duration_since(first).num_days() as f64 / 7.0;
+            let r = label(e.title_or_default(), &["rib"]);
+            r.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            let (l, rt) = (a < first, b > last);
+            if l {
+                r.add_css_class("cont-l");
+            }
+            if rt {
+                r.add_css_class("cont-r");
+            }
+            c.put(
+                &r,
+                Place {
+                    x: Axis::Span {
+                        from: col(from),
+                        to: col(to) + 1.0 / 7.0,
+                        inset: (if l { 2.0 } else { 5.0 }, if rt { 2.0 } else { 5.0 }),
+                    },
+                    y: Axis::Px {
+                        pos: RIB_Y + lane as f64 * RIB_H,
+                        size: RIB_H - 1.0,
+                    },
+                },
+            );
+        }
+    }
+
+    /// The month in the timeline's left column: a dot for every two
+    /// meetings (up to three), today filled, the day on the right outlined.
+    fn render_mini(&self, s: &Snapshot, cfg: &Config, zone: Tz, now: i64) {
+        let today = local_date(now, zone);
+        let cur = self.cursor();
+        let ws = cfg.week_start();
+        let days = agenda::month_grid(cur, ws);
+        let (events, ready) = self.events_in(s, agenda::grid_span(cur, ws, zone), cur);
+        let sig = format!("{cur}|{today}|{ready}|{}|{ws:?}", events.len());
+        if *self.mini_sig.borrow() == sig {
+            return;
+        }
+        *self.mini_sig.borrow_mut() = sig;
+        self.mini_name
+            .set_label(&cur.format("%B %Y").to_string().to_uppercase());
+        self.mini_today.set_visible(cur != today);
+        let g = &self.mini_grid;
+        while let Some(c) = g.first_child() {
+            g.remove(&c);
+        }
+        for (i, d) in days.iter().take(7).enumerate() {
+            let h = label(&d.format("%a").to_string()[..2].to_uppercase(), &["h"]);
+            h.set_xalign(0.5);
+            g.attach(&h, i as i32, 0, 1, 1);
+        }
+        for (i, &day) in days.iter().enumerate() {
+            let b = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            b.add_css_class("mday");
+            for (on, class) in [
+                (weekend(day), "we"),
+                (day.month() != cur.month(), "out"),
+                (day == today, "today"),
+                (day == cur, "shown"),
+            ] {
+                if on {
+                    b.add_css_class(class);
+                }
+            }
+            let n = label(&day.day().to_string(), &["n"]);
+            n.set_xalign(0.5);
+            let meetings = agenda::on_day(&events, day, zone)
+                .iter()
+                .filter(|e| e.meeting())
+                .count();
+            let dots = label(&"\u{2022}".repeat(meetings.div_ceil(2).min(3)), &["dots"]);
+            dots.set_xalign(0.5);
+            b.append(&n);
+            b.append(&dots);
+            b.set_tooltip_text(Some(&format!(
+                "{} \u{b7} {}",
+                day.format("%a %b %-d"),
+                match meetings {
+                    0 => "no meetings".to_string(),
+                    1 => "1 meeting".into(),
+                    n => format!("{n} meetings"),
+                }
+            )));
+            self.moves_to(&b, day);
+            g.attach(&b, (i % 7) as i32, (i / 7) as i32 + 1, 1, 1);
         }
     }
 

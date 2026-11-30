@@ -45,6 +45,12 @@ struct State {
     /// The calendar's id (for Google, the owner's address), from the last
     /// read: event pages in Google Calendar name it.
     calendar: Option<String>,
+    /// The last read, parsed: the month view expands other months from it.
+    /// Memory only, like the address.
+    feed: Option<Arc<ical::Feed>>,
+    /// The events of the last `range` request, so the drawer can open one
+    /// of them in Google Calendar.
+    extra: Vec<Event>,
     /// A fetch was asked for (start, `timetable refresh`, a config change).
     fetch_now: bool,
     snap: Snapshot,
@@ -222,6 +228,8 @@ fn fetch_once(d: &Shared) {
     if src == Source::None {
         let mut st = d.lock();
         st.events.clear();
+        st.feed = None;
+        st.extra.clear();
         st.fetched_at = None;
         st.error = None;
         st.location = None;
@@ -270,9 +278,13 @@ fn fetch_once(d: &Shared) {
             );
             let at = now();
             save_cache(at, &x.events);
+            let owner = feed.owner.clone();
+            let feed = Arc::new(feed);
             let mut st = d.lock();
             st.events = x.events;
-            st.calendar = feed.owner;
+            st.calendar = owner;
+            st.feed = Some(feed);
+            st.extra.clear();
             st.fetched_at = Some(at);
             st.error = None;
             st.cached = false;
@@ -479,7 +491,9 @@ fn to_board(st: &mut State, ev: BoardEvent) {
         return;
     }
     let show = match ev {
-        BoardEvent::Toggle { anchor } | BoardEvent::Show { anchor } => BoardEvent::Show { anchor },
+        BoardEvent::Toggle { anchor, view } | BoardEvent::Show { anchor, view } => {
+            BoardEvent::Show { anchor, view }
+        }
         other => other,
     };
     if matches!(show, BoardEvent::Hide) {
@@ -547,6 +561,7 @@ fn do_open(d: &Shared, key: Option<&str>, dry_run: bool) -> Result<String, Strin
                 let e = st
                     .events
                     .iter()
+                    .chain(&st.extra)
                     .find(|e| e.key() == k)
                     .ok_or("that event is no longer in the agenda")?;
                 (
@@ -648,6 +663,46 @@ fn focus(d: &Shared, action: FocusAction) -> Reply {
     reply
 }
 
+/// The longest span one `range` request may ask for.
+const RANGE_MAX: i64 = 100 * 86400;
+
+/// Expands the last read for a span the agenda does not cover. The lock is
+/// held only to copy the feed's handle and the config: the expansion runs
+/// without it, so the bar never waits on a month view.
+fn range(d: &Shared, from: i64, to: i64) -> Reply {
+    if to <= from || to - from > RANGE_MAX {
+        return Reply::err("a range runs forward and covers at most 100 days");
+    }
+    let (feed, cfg, held) = {
+        let st = d.lock();
+        let held = match st.feed {
+            Some(_) => vec![],
+            // Before the first read (started from the cache): what the
+            // agenda has.
+            None => st
+                .events
+                .iter()
+                .filter(|e| e.start < to && e.end.max(e.start + 1) > from)
+                .cloned()
+                .collect(),
+        };
+        (st.feed.clone(), st.cfg.clone(), held)
+    };
+    let events = match feed {
+        Some(feed) => {
+            let mut x = expand::expand(&feed, cfg.local_zone(), from, to);
+            agenda::mark_own(&mut x.events, &cfg.calendar.own_time);
+            x.events
+        }
+        None => held,
+    };
+    d.lock().extra = events.clone();
+    Reply {
+        events: Some(events),
+        ..Reply::ok()
+    }
+}
+
 fn handle(d: Shared, stream: Stream) {
     let Ok(read_half) = stream.try_clone() else {
         return;
@@ -706,14 +761,15 @@ fn handle(d: Shared, stream: Stream) {
                 }
                 return;
             }
-            Request::Toggle { anchor } => {
-                to_board(&mut d.lock(), BoardEvent::Toggle { anchor });
+            Request::Toggle { anchor, view } => {
+                to_board(&mut d.lock(), BoardEvent::Toggle { anchor, view });
                 Reply::ok()
             }
-            Request::Show { anchor } => {
-                to_board(&mut d.lock(), BoardEvent::Show { anchor });
+            Request::Show { anchor, view } => {
+                to_board(&mut d.lock(), BoardEvent::Show { anchor, view });
                 Reply::ok()
             }
+            Request::Range { from, to } => range(&d, from, to),
             Request::Hide => {
                 let mut st = d.lock();
                 st.pending = None;
@@ -784,6 +840,8 @@ pub fn run() -> Result<i32> {
         reminded: load_reminded(),
         joined: vec![],
         calendar: None,
+        feed: None,
+        extra: vec![],
         fetch_now: false,
         snap: Snapshot::default(),
         board_sig: String::new(),

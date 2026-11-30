@@ -123,7 +123,7 @@ pub fn main() -> glib::ExitCode {
             .inspect_err(|e| eprintln!("timetable-board: {e}"))
             .ok()
         };
-        let drawer = Drawer::new(app);
+        let drawer = Drawer::new(app, tx.clone());
         for path in [
             timetable_core::waybar::style_path(),
             timetable_core::paths::style_file(),
