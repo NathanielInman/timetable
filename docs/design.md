@@ -396,6 +396,7 @@ Unix seconds. It never contains the address.
 | `calendar.past_days` | `1` | Days back in the agenda |
 | `calendar.future_days` | `14` | Days ahead in the agenda |
 | `calendar.own_time` | `[]` | Titles that are your own time even with guests (`["Lunch"]`), any case, anywhere in the title |
+| `calendar.week_start` | `"sunday"` | The month's first column: `sunday` or `monday` |
 | `clock.format` | `"%a %b %-d  %H:%M"` | The bar clock, chrono strftime |
 | `clock.zone` | `""` | Your IANA zone; empty reads `TZ`, then `/etc/localtime` |
 | `clock.zones` | Chicago, EET, GMT | `[{ zone, label }]` for the drawer and tooltip |

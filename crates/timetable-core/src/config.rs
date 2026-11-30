@@ -46,6 +46,8 @@ pub struct CalendarConfig {
     /// Titles that are your own time even with others invited (`Lunch`),
     /// matched case-insensitively anywhere in the title.
     pub own_time: Vec<String>,
+    /// The first column of the month: `sunday` or `monday`.
+    pub week_start: String,
 }
 
 impl Default for CalendarConfig {
@@ -60,6 +62,7 @@ impl Default for CalendarConfig {
             past_days: 1,
             future_days: 14,
             own_time: vec![],
+            week_start: "sunday".into(),
         }
     }
 }
@@ -338,6 +341,12 @@ impl Config {
                 return Err(format!("{k}: `{v}` is not HH:MM"));
             }
         }
+        if !matches!(self.calendar.week_start.as_str(), "sunday" | "monday") {
+            return Err(format!(
+                "calendar.week_start: `{}` is not sunday or monday",
+                self.calendar.week_start
+            ));
+        }
         if self.drawer.width <= 0.0 {
             return Err("drawer.width must be above 0".into());
         }
@@ -398,6 +407,14 @@ impl Config {
             .collect()
     }
 
+    /// The first day of a week in the month view.
+    pub fn week_start(&self) -> chrono::Weekday {
+        match self.calendar.week_start.as_str() {
+            "monday" => chrono::Weekday::Mon,
+            _ => chrono::Weekday::Sun,
+        }
+    }
+
     /// Whether any calendar source is set.
     pub fn has_calendar(&self) -> bool {
         let c = &self.calendar;
@@ -442,6 +459,14 @@ mod tests {
         assert!(Config::parse("[day]\nstart = \"9am\"\n").is_err());
         assert!(Config::parse("[day]\nstart = \"18:00\"\nend = \"08:00\"\n").is_err());
         assert!(Config::parse("[drawer]\nwidth = 0\n").is_err());
+        assert!(Config::parse("[calendar]\nweek_start = \"Monday\"\n").is_err());
+    }
+
+    #[test]
+    fn weeks_start_on_sunday_unless_asked() {
+        assert_eq!(Config::default().week_start(), chrono::Weekday::Sun);
+        let c = Config::parse("[calendar]\nweek_start = \"monday\"\n").unwrap();
+        assert_eq!(c.week_start(), chrono::Weekday::Mon);
     }
 
     #[test]

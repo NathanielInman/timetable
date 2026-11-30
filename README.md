@@ -254,6 +254,7 @@ refresh = 5            # minutes between reads
 timeout = 60           # seconds one read may take
 past_days = 1          # the agenda runs from this many days back
 future_days = 14       # to this many days ahead
+week_start = "sunday"  # the month's first column: "sunday" or "monday"
 own_time = []          # titles that are your own time even with guests, e.g. ["Lunch"]
 
 [clock]

@@ -6,7 +6,7 @@
 use crate::config::Config;
 use crate::expand::{local_date, local_instant};
 use crate::model::{Event, Focus};
-use chrono::{Days, NaiveDate};
+use chrono::{Datelike, Days, Months, NaiveDate, Weekday};
 use chrono_tz::Tz;
 use std::collections::HashSet;
 
@@ -228,6 +228,61 @@ pub fn day_span(day: NaiveDate, cfg: &Config, zone: Tz) -> Span {
         local_instant(day.and_time(s), zone),
         local_instant(day.and_time(e), zone),
     )
+}
+
+/// Days a month view shows: six whole weeks.
+pub const GRID_DAYS: u64 = 42;
+
+/// The first day of the month view that holds `day`: the week start on or
+/// before the 1st.
+pub fn grid_start(day: NaiveDate, week_start: Weekday) -> NaiveDate {
+    let first = day.with_day(1).unwrap_or(day);
+    let back = first.weekday().days_since(week_start);
+    first
+        .checked_sub_days(Days::new(back as u64))
+        .unwrap_or(first)
+}
+
+/// The month view's 42 days, a row per week.
+pub fn month_grid(day: NaiveDate, week_start: Weekday) -> Vec<NaiveDate> {
+    grid_start(day, week_start)
+        .iter_days()
+        .take(GRID_DAYS as usize)
+        .collect()
+}
+
+/// From midnight on the month view's first day to midnight after its last:
+/// what the drawer asks the daemon for when it shows that month.
+pub fn grid_span(day: NaiveDate, week_start: Weekday, zone: Tz) -> Span {
+    let start = grid_start(day, week_start);
+    let end = start
+        .checked_add_days(Days::new(GRID_DAYS))
+        .unwrap_or(start);
+    (
+        crate::expand::midnight(start, zone),
+        crate::expand::midnight(end, zone),
+    )
+}
+
+/// `day` moved by whole months, kept inside a shorter month (Jan 31 plus
+/// one month is Feb 28).
+pub fn add_months(day: NaiveDate, months: i32) -> NaiveDate {
+    let n = Months::new(months.unsigned_abs());
+    if months >= 0 {
+        day.checked_add_months(n)
+    } else {
+        day.checked_sub_months(n)
+    }
+    .unwrap_or(day)
+}
+
+/// Free minutes in a day's span from `from` on (own time counts as free).
+pub fn free_minutes(events: &[Event], span: Span, from: i64, min_gap: i64) -> i64 {
+    let span = (span.0.max(from), span.1.max(from));
+    gaps(events, span, min_gap)
+        .iter()
+        .map(|(a, b)| (b - a) / 60)
+        .sum()
 }
 
 /// Busy time in a span: meetings merged where they overlap. Your own time
@@ -706,5 +761,41 @@ mod tests {
         );
         // Woken at 12:57: the five-minute one is not sent late.
         assert!(due_reminders(&d, at("12:57"), &[5, 1], &HashSet::new(), &[]).is_empty());
+    }
+
+    #[test]
+    fn month_grid_starts_on_the_week_start() {
+        let d = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
+        // December 2026 begins on a Tuesday.
+        let sun = month_grid(d(2026, 12, 17), Weekday::Sun);
+        assert_eq!(sun.len(), 42);
+        assert_eq!(sun[0], d(2026, 11, 29));
+        assert_eq!(sun[41], d(2027, 1, 9));
+        assert_eq!(grid_start(d(2026, 12, 1), Weekday::Mon), d(2026, 11, 30));
+        // A month that begins on the week start has no days before it.
+        assert_eq!(grid_start(d(2026, 11, 30), Weekday::Sun), d(2026, 11, 1));
+        assert_eq!(grid_start(d(2027, 2, 14), Weekday::Mon), d(2027, 2, 1));
+    }
+
+    #[test]
+    fn grid_span_runs_midnight_to_midnight_across_dst() {
+        let zone = chrono_tz::America::Chicago;
+        let d = NaiveDate::from_ymd_opt(2026, 11, 10).unwrap();
+        let (a, b) = grid_span(d, Weekday::Sun, zone);
+        assert_eq!(
+            a,
+            crate::expand::midnight(NaiveDate::from_ymd_opt(2026, 11, 1).unwrap(), zone)
+        );
+        // Six weeks, one of them an hour longer for the end of DST.
+        assert_eq!(b - a, 42 * 86400 + 3600);
+    }
+
+    #[test]
+    fn months_keep_inside_short_ones() {
+        let d = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
+        assert_eq!(add_months(d(2027, 1, 31), 1), d(2027, 2, 28));
+        assert_eq!(add_months(d(2027, 3, 31), -1), d(2027, 2, 28));
+        assert_eq!(add_months(d(2026, 12, 8), 12), d(2027, 12, 8));
+        assert_eq!(add_months(d(2026, 12, 8), -12), d(2025, 12, 8));
     }
 }
