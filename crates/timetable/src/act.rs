@@ -22,16 +22,10 @@ pub fn dispatch_for(template: &str, workspace: &str) -> String {
 
 /// Runs a command detached, in its own session, and reaps it.
 fn spawn_detached(mut cmd: Command) -> Result<()> {
-    use std::os::unix::process::CommandExt;
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
+    timetable_core::sys::detach(&mut cmd);
     let mut child = cmd.spawn()?;
     std::thread::spawn(move || child.wait());
     Ok(())

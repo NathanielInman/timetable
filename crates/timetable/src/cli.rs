@@ -159,17 +159,9 @@ fn ensure_daemon() -> Result<()> {
         .stdin(std::process::Stdio::null())
         .stdout(out.try_clone()?)
         .stderr(out);
-    {
-        use std::os::unix::process::CommandExt;
-        // Its own session, so restarting the bar does not take the daemon
-        // with it.
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::setsid();
-                Ok(())
-            });
-        }
-    }
+    // Its own session, so restarting the bar does not take the daemon with
+    // it.
+    timetable_core::sys::detach(&mut cmd);
     let mut child = cmd.spawn()?;
     for _ in 0..60 {
         std::thread::sleep(Duration::from_millis(50));

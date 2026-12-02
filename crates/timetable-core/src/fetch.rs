@@ -59,13 +59,10 @@ pub fn normalize(url: &str) -> Result<String> {
     }
 }
 
-/// Runs `url_command` with `sh -c` and reads the address from the first
+/// Runs `url_command` with `sh -c` (`cmd /C` on Windows) and reads the address from the first
 /// non-empty line it prints. At most 20 seconds.
 pub fn run_url_command(cmd: &str) -> Result<String> {
-    let cmd = crate::paths::expand_command(cmd);
-    let mut child = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(&cmd)
+    let mut child = crate::sys::shell(cmd)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
