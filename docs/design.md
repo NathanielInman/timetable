@@ -309,8 +309,8 @@ elsewhere, and closing gives up the keyboard and the pointer before the close
 animation. A press on the clock closes the drawer, and the toggle the bar then
 sends for that press is dropped unless it asks for the other view (a right
 click while the day is open goes to the month). Without Hyprland's Lua config
-(0.55) the surface takes the pointer everywhere: a click on its own monitor
-closes it and is spent.
+(0.55), or with a touch screen, the surface takes the pointer everywhere: a
+click on its own monitor closes it and is spent.
 
 The panel is `drawer.width` wide: a fraction of the monitor when 1 or
 less (0.6 by default), else logical pixels. Long text ellipsizes and
