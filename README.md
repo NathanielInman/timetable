@@ -106,7 +106,7 @@ day, <kbd>↑</kbd> and <kbd>↓</kbd> a week, <kbd>PgUp</kbd> and
 <kbd>PgDn</kbd> a month (a year with <kbd>Shift</kbd>), <kbd>Enter</kbd>
 opens the outlined day of the month, <kbd>t</kbd> comes back to today,
 <kbd>r</kbd> reads the calendar again, and <kbd>Esc</kbd> or a click outside
-closes it. One date is the cursor for both views: the day the day view
+closes it (on Hyprland the click still lands where you aimed it). One date is the cursor for both views: the day the day view
 shows is the day the month outlines.
 
 `timetable agenda` prints today in a terminal (`--days 3`, `--json`).

@@ -46,7 +46,7 @@ flowchart LR
 | [`bar-anchor`](https://github.com/NathanielInman/bar-anchor) | Anchoring and panel placement, shared by the waybar apps and pinned by tag in the root `Cargo.toml`. |
 | `timetable-core` | The model, the iCal reader, recurrence, links, agenda logic, fetching, config, protocol and the waybar reader. Pure where it can be. |
 | `timetable` | The `timetable` binary: daemon, CLI, waybar module, Join and notifications. |
-| `timetable-board` | The Linux drawer: GTK4 on `gtk4-layer-shell`, overlay layer, namespace `timetable`, keyboard exclusive while open. |
+| `timetable-board` | The Linux drawer: GTK4 on `gtk4-layer-shell`, overlay layer, namespace `timetable`, holds the keyboard while open (`bar_anchor::outside`). |
 
 ## Paths
 
@@ -298,8 +298,19 @@ its monitor and the bar's layer surface (`bar.namespace`) while the cursor
 is still on the clock, and sends the `Anchor` with the request. The drawer
 covers the monitor with a transparent overlay surface, places the panel
 next to the bar centered on the click (`bar_anchor::place`), and scales it
-open from the click point. A click outside the panel or `Esc` closes it.
-Without Hyprland, or with `--center`, it opens centered.
+open from the click point. Without Hyprland, or with `--center`, it opens
+centered.
+
+`Esc` closes the drawer. So does a click anywhere outside the panel, on any
+monitor, and it still lands where it was aimed (`bar_anchor::outside`). The
+surface takes the pointer on the panel only; while the drawer is open Hyprland
+binds the mouse buttons to a non-consuming event, which reports presses
+elsewhere, and closing gives up the keyboard and the pointer before the close
+animation. A press on the clock closes the drawer, and the toggle the bar then
+sends for that press is dropped unless it asks for the other view (a right
+click while the day is open goes to the month). Without Hyprland's Lua config
+(0.55) the surface takes the pointer everywhere: a click on its own monitor
+closes it and is spent.
 
 The panel is `drawer.width` wide: a fraction of the monitor when 1 or
 less (0.6 by default), else logical pixels. Long text ellipsizes and

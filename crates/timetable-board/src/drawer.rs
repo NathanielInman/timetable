@@ -10,12 +10,13 @@
 use crate::anim::{Motion, Spring};
 use crate::canvas::{Axis, Canvas, Place};
 use crate::stage::Stage;
+use bar_anchor::outside::Outside;
 use bar_anchor::Anchor;
 use chrono::{DateTime, Datelike, NaiveDate, Utc, Weekday};
 use chrono_tz::Tz;
 use gtk::prelude::*;
 use gtk::{gdk, glib};
-use gtk4_layer_shell::{Edge as LsEdge, KeyboardMode, Layer, LayerShell};
+use gtk4_layer_shell::{Edge as LsEdge, Layer, LayerShell};
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::{Rc, Weak};
@@ -344,6 +345,8 @@ pub struct Drawer {
     me: RefCell<Weak<Drawer>>,
     tx: async_channel::Sender<Msg>,
     window: gtk::ApplicationWindow,
+    /// Closes the drawer on an outside press, which still lands.
+    outside: Rc<Outside>,
     stage: Stage,
     spring: Spring,
     visible: Cell<bool>,
@@ -438,7 +441,6 @@ impl Drawer {
             window.set_anchor(e, true);
         }
         window.set_exclusive_zone(0);
-        window.set_keyboard_mode(KeyboardMode::Exclusive);
         // Without layer-shell (an X11 session) nothing stretches the window
         // over the monitor: size it to the first one instead.
         if !gtk4_layer_shell::is_supported() {
@@ -679,10 +681,12 @@ impl Drawer {
         );
         window.set_child(Some(&stage));
 
+        let outside = Outside::new(&window, "timetable");
         let d = Rc::new(Drawer {
             me: RefCell::new(Weak::new()),
             tx,
             window,
+            outside,
             stage,
             spring,
             visible: Cell::new(false),
@@ -970,8 +974,19 @@ impl Drawer {
                     d.hide();
                 }
             });
-            let s = self.spring.clone();
-            self.stage.connect_placed(move |(x, y)| s.set_origin(x, y));
+            let w = Rc::downgrade(self);
+            self.outside.connect(move || {
+                if let Some(d) = w.upgrade() {
+                    d.hide();
+                }
+            });
+            let w = Rc::downgrade(self);
+            self.stage.connect_placed(move |(x, y)| {
+                if let Some(d) = w.upgrade() {
+                    d.spring.set_origin(x, y);
+                    d.outside.placed(d.stage.rect());
+                }
+            });
         }
         let bind = |b: &gtk::Button, f: Action| {
             let w = Rc::downgrade(self);
@@ -1065,11 +1080,16 @@ impl Drawer {
             Msg::Event(BoardEvent::Show { anchor, view }) => self.show(anchor, view),
             Msg::Event(BoardEvent::Toggle { anchor, view }) => {
                 if !self.visible.get() {
-                    self.show(anchor, view);
+                    // The click on the clock that just closed it, unless it
+                    // asks for the other view: a right click on the clock
+                    // while the day is open goes to the month.
+                    let closed = self.outside.swallow_toggle();
+                    if !closed || view.is_some_and(|v| v != self.mode.get()) {
+                        self.show(anchor, view);
+                    }
                 } else {
                     match view {
-                        // Right-click on the clock while the day is open:
-                        // the month, not a close.
+                        // The other view was asked for: switch, don't close.
                         Some(v) if v != self.mode.get() => self.set_mode(v),
                         _ => self.hide(),
                     }
@@ -1142,6 +1162,7 @@ impl Drawer {
     }
 
     fn show(self: &Rc<Self>, anchor: Option<Anchor>, view: Option<OpenView>) {
+        self.outside.opened();
         if let Some(name) = anchor.as_ref().and_then(|a| a.monitor.clone()) {
             if let Some(m) = find_monitor(&name) {
                 self.window.set_monitor(Some(&m));
@@ -1172,6 +1193,7 @@ impl Drawer {
         if !self.visible.replace(false) {
             return;
         }
+        self.outside.closing();
         // A look at another day is brief: the next open is today again.
         self.offset.set(0);
         self.clear_sigs();
