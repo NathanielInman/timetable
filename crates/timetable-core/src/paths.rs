@@ -5,7 +5,9 @@
 use std::path::PathBuf;
 
 pub fn home() -> PathBuf {
-    std::env::var_os("HOME")
+    let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    std::env::var_os(var)
+        .or_else(|| std::env::var_os("HOME"))
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/"))
 }
@@ -15,14 +17,17 @@ pub fn expand(s: &str) -> PathBuf {
     let s = s.trim();
     if s == "~" {
         home()
-    } else if let Some(rest) = s.strip_prefix("~/") {
+    } else if let Some(rest) = s
+        .strip_prefix("~/")
+        .or_else(|| s.strip_prefix("~\\").filter(|_| cfg!(windows)))
+    {
         home().join(rest)
     } else {
         PathBuf::from(s)
     }
 }
 
-/// A command line with a leading `~/` expanded, for `sh -c`.
+/// A command line with a leading `~/` expanded, for `sh -c` (or `cmd /C`).
 pub fn expand_command(c: &str) -> String {
     let c = c.trim();
     match c.strip_prefix("~/") {
@@ -42,7 +47,24 @@ fn xdg_config() -> PathBuf {
 }
 
 pub fn config_dir() -> PathBuf {
-    env_dir("TIMETABLE_CONFIG_DIR").unwrap_or_else(|| xdg_config().join("timetable"))
+    if let Some(d) = env_dir("TIMETABLE_CONFIG_DIR") {
+        return d;
+    }
+    if cfg!(windows) {
+        return env_dir("APPDATA")
+            .unwrap_or_else(|| home().join("AppData/Roaming"))
+            .join("timetable");
+    }
+    // XDG layout on macOS too: it is where developers keep dot-files.
+    xdg_config().join("timetable")
+}
+
+/// Windows keeps state, cache and the run files under `%LOCALAPPDATA%`.
+#[cfg(windows)]
+fn local_app_data() -> PathBuf {
+    env_dir("LOCALAPPDATA")
+        .unwrap_or_else(|| home().join("AppData/Local"))
+        .join("timetable")
 }
 
 /// Logs, the running focus block and the reminders already sent.
@@ -50,6 +72,9 @@ pub fn state_dir() -> PathBuf {
     if let Some(d) = env_dir("TIMETABLE_STATE_DIR") {
         return d;
     }
+    #[cfg(windows)]
+    return local_app_data().join("state");
+    #[cfg(not(windows))]
     env_dir("XDG_STATE_HOME")
         .unwrap_or_else(|| home().join(".local/state"))
         .join("timetable")
@@ -60,6 +85,9 @@ pub fn cache_dir() -> PathBuf {
     if let Some(d) = env_dir("TIMETABLE_CACHE_DIR") {
         return d;
     }
+    #[cfg(windows)]
+    return local_app_data().join("cache");
+    #[cfg(not(windows))]
     env_dir("XDG_CACHE_HOME")
         .unwrap_or_else(|| home().join(".cache"))
         .join("timetable")
@@ -79,17 +107,23 @@ pub fn runtime_dir() -> PathBuf {
         let base = env_dir("TMPDIR").unwrap_or_else(|| PathBuf::from("/tmp"));
         base.join(format!("timetable-{}", unsafe { libc::getuid() }))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        home().join(".timetable").join("run")
+        local_app_data().join("run")
     }
 }
 
+/// Where clients find the daemon: a Unix socket, or on Windows a file
+/// holding the localhost port and the token (see `transport`).
 pub fn socket_path() -> PathBuf {
-    runtime_dir().join("timetable.sock")
+    if cfg!(windows) {
+        runtime_dir().join("timetable.port")
+    } else {
+        runtime_dir().join("timetable.sock")
+    }
 }
 
-/// Held (flock) by the running daemon, so two daemons started at once by
+/// Held (flock, or an unshared open on Windows) by the running daemon, so two daemons started at once by
 /// the two bars (one per monitor) cannot both bind the socket.
 pub fn lock_path() -> PathBuf {
     runtime_dir().join("daemon.lock")
@@ -142,7 +176,7 @@ pub fn tilde(p: &std::path::Path) -> String {
     let home = home();
     match p.strip_prefix(&home) {
         Ok(rest) if rest.as_os_str().is_empty() => "~".into(),
-        Ok(rest) => format!("~/{}", rest.display()),
+        Ok(rest) => format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display()),
         Err(_) => p.display().to_string(),
     }
 }

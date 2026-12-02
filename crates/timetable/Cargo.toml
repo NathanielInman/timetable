@@ -17,6 +17,8 @@ bar-anchor.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
-libc.workspace = true
 chrono.workspace = true
 chrono-tz.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

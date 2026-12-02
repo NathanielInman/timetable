@@ -309,6 +309,7 @@ mod tests {
         assert_eq!(source(&c), Source::File);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_command_supplies_the_address() {
         assert_eq!(
@@ -317,5 +318,16 @@ mod tests {
         );
         assert!(run_url_command("exit 3").is_err());
         assert!(run_url_command("true").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_command_supplies_the_address() {
+        assert_eq!(
+            run_url_command("echo. & echo https://example.com/a.ics").unwrap(),
+            "https://example.com/a.ics"
+        );
+        assert!(run_url_command("exit 3").is_err());
+        assert!(run_url_command("rem").is_err());
     }
 }

@@ -874,9 +874,13 @@ pub fn run() -> Result<i32> {
     eprintln!("timetable: listening on {}", paths::socket_path().display());
     loop {
         match listener.accept() {
-            Ok(stream) => {
+            Ok(incoming) => {
                 let d = d.clone();
-                std::thread::spawn(move || handle(d, stream));
+                std::thread::spawn(move || {
+                    if let Some(stream) = incoming.authorize() {
+                        handle(d, stream);
+                    }
+                });
             }
             Err(e) => {
                 eprintln!("timetable: accept failed: {e}");
