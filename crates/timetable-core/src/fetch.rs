@@ -195,7 +195,15 @@ impl std::fmt::Display for FetchError {
 
 /// Downloads a feed.
 pub fn download(url: &str, timeout: Duration) -> std::result::Result<String, FetchError> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let builder = ureq::Agent::config_builder();
+    #[cfg(target_os = "macos")]
+    let builder = builder.tls_config(
+        ureq::tls::TlsConfig::builder()
+            .provider(ureq::tls::TlsProvider::NativeTls)
+            .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+            .build(),
+    );
+    let agent: ureq::Agent = builder
         .timeout_global(Some(timeout))
         .user_agent(concat!("timetable/", env!("CARGO_PKG_VERSION")))
         .build()

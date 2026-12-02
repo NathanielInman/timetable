@@ -178,6 +178,12 @@ fn ensure_daemon() -> Result<()> {
 }
 
 fn open(toggle: bool, args: &[String]) -> Result<i32> {
+    if !cfg!(target_os = "linux") {
+        return Err(anyhow!(
+            "the drawer is a Linux (Wayland layer-shell) panel and is not on this platform yet; \
+             `timetable agenda` shows the day"
+        ));
+    }
     let (cfg, _) = Config::load();
     // Ask the compositor first: the cursor is still on the clock.
     let anchor = bar_anchor::hypr::anchor(&cfg.bar.namespace, flag(args, "--center"));
@@ -422,7 +428,11 @@ fn check(ok: Option<bool>, what: &str, detail: &str) {
 
 fn on_path(bin: &str) -> bool {
     std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).any(|d| d.join(bin).is_file()))
+        .map(|p| {
+            std::env::split_paths(&p).any(|d| {
+                d.join(bin).is_file() || (cfg!(windows) && d.join(format!("{bin}.exe")).is_file())
+            })
+        })
         .unwrap_or(false)
 }
 
@@ -510,55 +520,102 @@ fn doctor() -> Result<i32> {
             ),
         );
     }
-    match bar_anchor::hypr::socket() {
-        Some(_) => check(
-            Some(true),
-            "Hyprland IPC",
-            "the drawer opens from the clicked clock; Join switches workspace",
-        ),
-        None => check(None, "Hyprland IPC", "not found; the drawer opens centered"),
-    }
-    for (bin, why) in [
-        ("notify-send", "reminders and the end of a focus block"),
-        ("xdg-open", "the default opener for Join"),
-    ] {
-        check(
-            Some(on_path(bin)),
-            bin,
-            if on_path(bin) { why } else { "not on PATH" },
-        );
-    }
-    match timetable_core::waybar::config_path() {
-        Some(p) => {
-            let text = std::fs::read_to_string(&p).unwrap_or_default();
-            let has = text.contains("timetable bar");
+    if cfg!(target_os = "linux") {
+        match bar_anchor::hypr::socket() {
+            Some(_) => check(
+                Some(true),
+                "Hyprland IPC",
+                "the drawer opens from the clicked clock; Join switches workspace",
+            ),
+            None => check(None, "Hyprland IPC", "not found; the drawer opens centered"),
+        }
+        for (bin, why) in [
+            ("notify-send", "reminders and the end of a focus block"),
+            ("xdg-open", "the default opener for Join"),
+        ] {
             check(
-                Some(has),
-                "waybar config",
-                &format!(
-                    "{}: {}",
-                    paths::tilde(&p),
-                    if has {
-                        "has `timetable bar`"
-                    } else {
-                        "no module runs `timetable bar`"
-                    }
-                ),
+                Some(on_path(bin)),
+                bin,
+                if on_path(bin) { why } else { "not on PATH" },
             );
         }
-        None => check(None, "waybar config", "not found"),
-    }
-    let board = std::env::current_exe()
-        .ok()
-        .and_then(|e| e.parent().map(|d| d.join("timetable-board")))
-        .filter(|p| p.exists());
-    match board {
-        Some(p) => check(Some(true), "drawer", &p.display().to_string()),
-        None => check(
-            None,
-            "drawer",
-            "timetable-board not next to timetable; it must be on PATH",
-        ),
+        match timetable_core::waybar::config_path() {
+            Some(p) => {
+                let text = std::fs::read_to_string(&p).unwrap_or_default();
+                let has = text.contains("timetable bar");
+                check(
+                    Some(has),
+                    "waybar config",
+                    &format!(
+                        "{}: {}",
+                        paths::tilde(&p),
+                        if has {
+                            "has `timetable bar`"
+                        } else {
+                            "no module runs `timetable bar`"
+                        }
+                    ),
+                );
+            }
+            None => check(None, "waybar config", "not found"),
+        }
+        let board = std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(|d| d.join("timetable-board")))
+            .filter(|p| p.exists());
+        match board {
+            Some(p) => check(Some(true), "drawer", &p.display().to_string()),
+            None => check(
+                None,
+                "drawer",
+                "timetable-board not next to timetable; it must be on PATH",
+            ),
+        }
+    } else {
+        desktop_checks(&cfg);
     }
     Ok(if failed { 1 } else { 0 })
+}
+
+/// Windows and macOS: what stands in for the Linux desktop pieces.
+fn desktop_checks(cfg: &Config) {
+    if cfg!(target_os = "macos") {
+        let ok = on_path("osascript");
+        check(
+            Some(ok),
+            "osascript",
+            if ok {
+                "reminders and the end of a focus block (no Join button)"
+            } else {
+                "not on PATH; no notifications"
+            },
+        );
+    } else {
+        check(
+            Some(true),
+            "notifications",
+            "Windows toasts for reminders and the end of a focus block (no Join button)",
+        );
+    }
+    let opener = cfg.join.opener.split_whitespace().next().unwrap_or("");
+    let ok = !opener.is_empty() && on_path(opener);
+    check(
+        Some(ok),
+        "join.opener",
+        &if ok {
+            format!("{opener} opens Join's links")
+        } else {
+            format!("`{opener}` not on PATH")
+        },
+    );
+    check(
+        None,
+        "drawer",
+        "not on this platform yet (it is a Linux layer-shell panel); `timetable agenda` shows the day",
+    );
+    check(
+        None,
+        "waybar",
+        "not on this platform; `timetable bar` still prints the bar line as JSON",
+    );
 }

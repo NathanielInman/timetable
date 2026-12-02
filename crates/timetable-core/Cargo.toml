@@ -16,7 +16,15 @@ anyhow.workspace = true
 chrono.workspace = true
 chrono-tz.workspace = true
 rrule = "0.14"
+
+# rustls with ring on Linux and Windows. ring's C code cannot be built for
+# macOS from Linux, so macOS uses its own TLS (Security.framework, through
+# native-tls) and the system's trusted roots.
+[target.'cfg(not(target_os = "macos"))'.dependencies]
 ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+ureq = { version = "3", default-features = false, features = ["native-tls-no-default", "gzip"] }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

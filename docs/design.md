@@ -71,6 +71,12 @@ times, links) and when they were read, never the address; it is used at
 start when it is under a week old, so the bar has an agenda before the
 first read finishes.
 
+On Windows the config is under `%APPDATA%\timetable`; state, cache and the
+runtime directory are `state`, `cache` and `run` under
+`%LOCALAPPDATA%\timetable`. macOS keeps the Linux layout, with `$TMPDIR`
+(already per user) for the runtime directory when `XDG_RUNTIME_DIR` is
+unset. See Windows and macOS for the socket there.
+
 ## Reading the calendar
 
 The source is the first of `calendar.file`, `calendar.url` and
@@ -394,6 +400,35 @@ opaque drawer. `accent` or `frost` becomes the accent; `green`, `yellow`,
 lowest first: the built-in `style.css`, the bar-derived tokens,
 `~/.config/timetable/style.css`.
 
+## Windows and macOS
+
+The core, the daemon and the CLI build on all three; the bar and the
+drawer stay Linux desktop pieces.
+
+- **Socket.** macOS uses the Unix socket. Windows has no Unix socket in
+  `std`, so the daemon listens on `127.0.0.1` on a port the system picks
+  and writes `<port> <token>` to `timetable.port` in the runtime
+  directory; the token is 64 random hex digits made at start. A client's
+  first line must be `AUTH <token>`; the daemon reads it on the client's
+  own thread (5 seconds at most) and closes the connection on a mismatch.
+  The lock is the lock file opened with no sharing, which Windows releases
+  when the daemon dies, as `flock` does.
+- **TLS.** ring, under rustls, has C code that cannot be built for macOS
+  from Linux, so macOS fetches through native-tls (Security.framework)
+  with the system's trusted roots. Linux and Windows keep rustls.
+- **Notifications.** macOS runs `osascript -e 'display notification ...'`
+  (no app bundle needed); Windows shows a toast through notify-rust.
+  Neither has the Join button: `timetable join` takes its place.
+- **Join.** No Hyprland, so no workspace switch. macOS runs the opener
+  through `sh -c` as Linux does, default `open`. Windows has no `sh` and
+  `cmd /C` would read `&` and `%` in a link, so the opener's words run
+  directly with the link last; the default is
+  `rundll32 url.dll,FileProtocolHandler`, the default browser.
+- **`url_command`** runs with `cmd /C` on Windows.
+- **Drawer.** `timetable toggle` and `show` fail with a message pointing at
+  `timetable agenda`; `doctor` reports the drawer and waybar as not on this
+  platform.
+
 ## Protocol
 
 Newline-delimited JSON on the socket, one request per line, one reply per
@@ -448,7 +483,7 @@ Unix seconds. It never contains the address.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `calendar.url_command` | `""` | Prints the address, run with `sh -c` |
+| `calendar.url_command` | `""` | Prints the address, run with `sh -c` (`cmd /C` on Windows) |
 | `calendar.url` | `""` | The address itself |
 | `calendar.file` | `""` | A local `.ics` file; wins over the other two |
 | `calendar.owner` | `""` | Your address, for declines; derived when empty |
@@ -477,7 +512,7 @@ Unix seconds. It never contains the address.
 | `bar.namespace` | `"waybar"` | The bar's layer-shell namespace |
 | `join.workspace` | `"2"` | Workspace to switch to; empty stays put |
 | `join.dispatch` | `"hl.dsp.focus({ workspace = {workspace} })"` | Hyprland dispatch |
-| `join.opener` | `"xdg-open"` | Opens the link, its last argument; also opens events in Google Calendar |
+| `join.opener` | `"xdg-open"` (`"open"` on macOS, `"rundll32 url.dll,FileProtocolHandler"` on Windows) | Opens the link, its last argument; also opens events in Google Calendar |
 | `reminders.minutes` | `[5, 1]` | Minutes before each timed event |
 | `focus.minutes` | `50` | Block length on a free day |
 | `focus.lead` | `2` | End this long before the next event |

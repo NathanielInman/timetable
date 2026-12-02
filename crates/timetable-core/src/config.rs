@@ -173,7 +173,8 @@ pub struct JoinConfig {
     /// the Lua config's `hl.dsp.focus`.
     pub dispatch: String,
     /// Opens the link, which is passed as one more argument (`sh -c
-    /// '<opener> "$1"'`).
+    /// '<opener> "$1"'`; on Windows the opener's words run directly, the
+    /// link last).
     pub opener: String,
 }
 
@@ -182,8 +183,19 @@ impl Default for JoinConfig {
         JoinConfig {
             workspace: "2".into(),
             dispatch: "hl.dsp.focus({ workspace = {workspace} })".into(),
-            opener: "xdg-open".into(),
+            opener: default_opener().into(),
         }
+    }
+}
+
+/// The platform's way to open a link in the default browser.
+pub fn default_opener() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "open"
+    } else if cfg!(windows) {
+        "rundll32 url.dll,FileProtocolHandler"
+    } else {
+        "xdg-open"
     }
 }
 

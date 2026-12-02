@@ -59,13 +59,34 @@ pub fn join(cfg: &Config, e: &Event) -> Result<String> {
 /// Opens a link with `join.opener`, the browser (and profile) meetings
 /// open in.
 pub fn open(cfg: &Config, link: &str) -> Result<()> {
-    let opener = timetable_core::paths::expand_command(&cfg.join.opener);
+    spawn_detached(opener_command(&cfg.join.opener, link)?)
+}
+
+/// `sh -c '<opener> "$1"' timetable <link>`: the link stays one argument
+/// whatever it holds.
+#[cfg(unix)]
+fn opener_command(opener: &str, link: &str) -> Result<Command> {
+    let opener = timetable_core::paths::expand_command(opener);
     let mut cmd = Command::new("sh");
     cmd.arg("-c")
         .arg(format!("{opener} \"$1\""))
         .arg("timetable")
         .arg(link);
-    spawn_detached(cmd)
+    Ok(cmd)
+}
+
+/// Windows has no `sh`, and `cmd /C` would read `&` and `%` in a link. The
+/// opener runs directly: its words, then the link as one argument.
+#[cfg(windows)]
+fn opener_command(opener: &str, link: &str) -> Result<Command> {
+    let opener = timetable_core::paths::expand_command(opener);
+    let mut words = opener.split_whitespace();
+    let prog = words
+        .next()
+        .ok_or_else(|| anyhow!("join.opener is empty"))?;
+    let mut cmd = Command::new(prog);
+    cmd.args(words).arg(link);
+    Ok(cmd)
 }
 
 /// Called when a notification's button is pressed.
@@ -74,6 +95,7 @@ pub type OnAction = Box<dyn FnOnce() + Send>;
 /// A desktop notification through `notify-send`. With `action`, waits on
 /// a helper thread for the button and calls `on_action` when it is
 /// pressed.
+#[cfg(not(any(target_os = "macos", windows)))]
 pub fn notify(summary: &str, body: &str, action: Option<(&str, OnAction)>) {
     let mut cmd = Command::new("notify-send");
     cmd.arg("--app-name=Timetable")
@@ -97,6 +119,36 @@ pub fn notify(summary: &str, body: &str, action: Option<(&str, OnAction)>) {
         None => {
             let _ = cmd.stdout(Stdio::null()).status();
         }
+    });
+}
+
+/// A notification through Notification Center. `osascript` needs no app
+/// bundle and no Objective-C build step, but it has no buttons: the action
+/// is left out (`timetable join` does the same).
+#[cfg(target_os = "macos")]
+pub fn notify(summary: &str, body: &str, _action: Option<(&str, OnAction)>) {
+    let q = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    let script = format!(
+        "display notification \"{}\" with title \"Timetable\" subtitle \"{}\"",
+        q(body),
+        q(summary)
+    );
+    let mut cmd = Command::new("osascript");
+    cmd.arg("-e").arg(script);
+    let _ = spawn_detached(cmd);
+}
+
+/// A Windows toast. It has no buttons here: the action is left out
+/// (`timetable join` does the same).
+#[cfg(windows)]
+pub fn notify(summary: &str, body: &str, _action: Option<(&str, OnAction)>) {
+    let (summary, body) = (summary.to_string(), body.to_string());
+    std::thread::spawn(move || {
+        let _ = notify_rust::Notification::new()
+            .appname("Timetable")
+            .summary(&summary)
+            .body(&body)
+            .show();
     });
 }
 

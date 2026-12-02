@@ -132,6 +132,29 @@ timetable doctor
 Reminders need `notify-send` (libnotify) and Join opens links with
 `xdg-open`.
 
+### Windows and macOS
+
+The daemon, the calendar, reminders, focus blocks, Join and every command
+build and run on Windows and macOS too (`cargo build --release`, then put
+`timetable` on your PATH). The bar and the drawer are Linux desktop pieces:
+
+| Piece | Linux | macOS | Windows |
+|---|---|---|---|
+| Daemon socket | Unix socket | Unix socket | localhost port, guarded by a token in a file only you can read |
+| Calendar fetch | rustls | the system's TLS and trusted roots | rustls |
+| Reminders, end of focus | `notify-send`, with a Join button | Notification Center (`osascript`), no Join button | a Windows toast, no Join button |
+| Join | Hyprland workspace, then `join.opener` | `open` | the default browser (`rundll32 url.dll,FileProtocolHandler`) |
+| `calendar.url_command` | `sh -c` | `sh -c` | `cmd /C` |
+| Bar line | waybar | not yet: `timetable bar` prints it | not yet: `timetable bar` prints it |
+| Drawer | GTK4 layer-shell | not yet: `timetable agenda` shows the day | not yet: `timetable agenda` shows the day |
+
+Without a Join button, `timetable join` joins the meeting a reminder was
+about. On Windows `join.opener` runs directly, its words then the link, with
+no shell. Config lives in `~/.config/timetable` on macOS and
+`%APPDATA%\timetable` on Windows; state, cache and the daemon's port file
+under `%LOCALAPPDATA%\timetable` there. `timetable doctor` lists what stands in
+for each Linux piece.
+
 ## Point it at your calendar
 
 In Google Calendar, open **Settings**, pick your calendar under **Settings
@@ -300,6 +323,7 @@ namespace = "waybar"   # the bar's layer-shell namespace, for anchoring
 workspace = "2"        # Hyprland workspace to switch to; "" stays put
 dispatch = "hl.dsp.focus({ workspace = {workspace} })"   # the Lua dispatcher
 opener = "xdg-open"    # gets the link as its last argument, and the
+                       # ("open" on macOS, "rundll32 url.dll,FileProtocolHandler" on Windows)
                        # events Timetable opens in Google Calendar
 # Chrome opens links in the profile used last; to pin the one your calendar
 # signs in to: opener = 'google-chrome-stable --profile-directory="Profile 1"'
