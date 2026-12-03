@@ -28,84 +28,166 @@ Usage:
                                     today's events (and N-1 more days) as text
   timetable refresh                 read the calendar again now
   timetable status [--json]         where the calendar stands
-  timetable doctor                  check the setup
+  timetable doctor                  check the setup; fails when something is broken
+  timetable restart                 start the installed daemon and drawer afresh
+                                    (after an upgrade)
   timetable daemon                  run the daemon in the foreground
   timetable --version
 
 Config: ~/.config/timetable/config.toml
 ";
 
-fn flag(args: &[String], name: &str) -> bool {
-    args.iter().any(|a| a == name)
+/// What a command was given, checked against what it takes: a flag it does
+/// not know is a mistake, not something to ignore (`join --dryrun` must not
+/// join).
+#[derive(Debug, Default, PartialEq)]
+struct Args {
+    flags: Vec<String>,
+    values: Vec<(String, String)>,
 }
 
-fn value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
-    args.iter()
-        .position(|a| a == name)
-        .and_then(|i| args.get(i + 1))
-        .map(String::as_str)
+impl Args {
+    fn parse(cmd: &str, given: &[String], flags: &[&str], values: &[&str]) -> Result<Args> {
+        let mut out = Args::default();
+        let mut it = given.iter();
+        while let Some(a) = it.next() {
+            let (name, inline) = match a.split_once('=') {
+                Some((n, v)) => (n, Some(v.to_string())),
+                None => (a.as_str(), None),
+            };
+            if values.contains(&name) {
+                let v = inline
+                    .or_else(|| it.next().cloned())
+                    .ok_or_else(|| anyhow!("{name} takes a value"))?;
+                out.values.push((name.into(), v));
+            } else if flags.contains(&name) && inline.is_none() {
+                out.flags.push(name.into());
+            } else {
+                return Err(anyhow!(
+                    "`timetable {cmd}` does not take `{a}` (try `timetable --help`)"
+                ));
+            }
+        }
+        Ok(out)
+    }
+
+    fn flag(&self, name: &str) -> bool {
+        self.flags.iter().any(|f| f == name)
+    }
+
+    fn value(&self, name: &str) -> Option<&str> {
+        self.values
+            .iter()
+            .rev()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+    }
 }
 
 pub fn run(args: &[String]) -> Result<i32> {
     let rest = args.get(1..).unwrap_or(&[]);
-    match args.first().map(String::as_str) {
-        None | Some("help" | "-h" | "--help") => {
+    let Some(cmd) = args.first().map(String::as_str) else {
+        print!("{HELP}");
+        return Ok(0);
+    };
+    if [cmd]
+        .into_iter()
+        .chain(rest.iter().map(String::as_str))
+        .any(|a| matches!(a, "-h" | "--help"))
+    {
+        print!("{HELP}");
+        return Ok(0);
+    }
+    let takes = |flags: &[&str], values: &[&str]| Args::parse(cmd, rest, flags, values);
+    match cmd {
+        "help" => {
             print!("{HELP}");
             Ok(0)
         }
-        Some("-V" | "--version" | "version") => {
+        "-V" | "--version" | "version" => {
             println!("timetable {}", env!("CARGO_PKG_VERSION"));
             Ok(0)
         }
-        Some("daemon") => crate::daemon::run(),
-        Some("bar") => bar(),
-        Some(cmd @ ("toggle" | "show")) => open(cmd == "toggle", rest),
-        Some("hide") => {
+        "daemon" => {
+            takes(&[], &[])?;
+            crate::daemon::run()
+        }
+        "bar" => {
+            takes(&[], &[])?;
+            bar()
+        }
+        "toggle" | "show" => open(cmd == "toggle", &takes(&["--center", "--month"], &[])?),
+        "hide" => {
+            takes(&[], &[])?;
             if timetable_core::transport::daemon_alive() {
                 send(&Request::Hide)?;
             }
             Ok(0)
         }
-        Some("join") => command(Request::Join {
-            key: value(rest, "--key").map(String::from),
-            dry_run: flag(rest, "--dry-run"),
-        }),
-        Some("calendar") => command(Request::Open {
-            key: value(rest, "--key").map(String::from),
-            dry_run: flag(rest, "--dry-run"),
-        }),
-        Some("focus") => match rest.first().map(String::as_str) {
-            Some("start") => command(Request::Focus {
-                action: FocusAction::Start,
-            }),
-            Some("stop") => command(Request::Focus {
-                action: FocusAction::Stop,
-            }),
-            Some("toggle") | None => command(Request::Focus {
-                action: FocusAction::Toggle,
-            }),
-            Some("status") => focus_status(),
-            Some(o) => Err(anyhow!(
-                "unknown focus command `{o}` (start, stop, toggle, status)"
-            )),
-        },
-        Some("refresh") => refresh(),
-        Some("agenda") => {
-            let days = value(rest, "--days")
+        "join" | "calendar" => {
+            let a = takes(&["--dry-run"], &["--key"])?;
+            let key = a.value("--key").map(String::from);
+            let dry_run = a.flag("--dry-run");
+            command(if cmd == "join" {
+                Request::Join { key, dry_run }
+            } else {
+                Request::Open { key, dry_run }
+            })
+        }
+        "focus" => {
+            let what = rest.first().map_or("toggle", String::as_str);
+            Args::parse("focus", rest.get(1..).unwrap_or(&[]), &[], &[])?;
+            let action = match what {
+                "start" => FocusAction::Start,
+                "stop" => FocusAction::Stop,
+                "toggle" => FocusAction::Toggle,
+                "status" => return focus_status(),
+                o => {
+                    return Err(anyhow!(
+                        "unknown focus command `{o}` (start, stop, toggle, status)"
+                    ))
+                }
+            };
+            command(Request::Focus { action })
+        }
+        "refresh" => {
+            takes(&[], &[])?;
+            refresh()
+        }
+        "agenda" => {
+            let a = takes(&["--json"], &["--days"])?;
+            let days = a
+                .value("--days")
                 .map(|d| {
                     d.parse::<u32>()
                         .map_err(|_| anyhow!("--days takes a number"))
                 })
                 .transpose()?
                 .unwrap_or(1);
-            agenda_cmd(days.clamp(1, 14), flag(rest, "--json"))
+            agenda_cmd(days, a.flag("--json"))
         }
-        Some("status") => status(flag(rest, "--json")),
-        Some("doctor") => doctor(),
-        Some(other) => Err(anyhow!(
+        "status" => status(takes(&["--json"], &[])?.flag("--json")),
+        "doctor" => {
+            takes(&[], &[])?;
+            doctor()
+        }
+        "restart" => {
+            takes(&[], &[])?;
+            restart()
+        }
+        other => Err(anyhow!(
             "unknown command `{other}` (try `timetable --help`)"
         )),
     }
+}
+
+/// The config for a command, saying on stderr when the file is broken.
+fn config() -> Config {
+    let (cfg, err) = Config::load();
+    if let Some(e) = err {
+        eprintln!("timetable: config problem, using the defaults here: {e}");
+    }
+    cfg
 }
 
 fn reply(req: &Request) -> Result<Reply> {
@@ -149,11 +231,7 @@ fn ensure_daemon() -> Result<()> {
     }
     let exe = exe()?;
     let log = paths::daemon_log();
-    std::fs::create_dir_all(paths::state_dir())?;
-    let out = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log)?;
+    let out = paths::open_log(&log)?;
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("daemon")
         .stdin(std::process::Stdio::null())
@@ -177,7 +255,42 @@ fn ensure_daemon() -> Result<()> {
     Err(anyhow!("the daemon did not start; see {}", log.display()))
 }
 
-fn open(toggle: bool, args: &[String]) -> Result<i32> {
+/// Stops the daemon and the drawer and starts the installed ones: after an
+/// upgrade the old ones would keep running.
+fn restart() -> Result<i32> {
+    let alive = timetable_core::transport::daemon_alive;
+    if alive() {
+        if let Err(e) = send(&Request::Quit) {
+            // A daemon older than 0.3 does not know how. One that exits
+            // before its answer is read is one that did.
+            if e.to_string().contains("bad request") {
+                return Err(anyhow!(
+                    "this daemon is older than 0.3: stop it with `pkill -x timetable-board; pkill -f 'timetable daemon'`, then run this again"
+                ));
+            }
+        }
+        // It exits right after its answer. A bar may start the new one
+        // before this sees the old one gone.
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while alive() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    ensure_daemon()?;
+    println!(
+        "Running {}",
+        running_version().unwrap_or_else(|| "a daemon that did not answer".into())
+    );
+    Ok(0)
+}
+
+fn running_version() -> Option<String> {
+    timetable_core::protocol::request_within(&Request::Ping, Duration::from_secs(2))
+        .ok()?
+        .version
+}
+
+fn open(toggle: bool, args: &Args) -> Result<i32> {
     if !cfg!(target_os = "linux") {
         return Err(anyhow!(
             "the drawer is a Linux (Wayland layer-shell) panel and is not on this platform yet; \
@@ -186,8 +299,8 @@ fn open(toggle: bool, args: &[String]) -> Result<i32> {
     }
     let (cfg, _) = Config::load();
     // Ask the compositor first: the cursor is still on the clock.
-    let anchor = bar_anchor::hypr::anchor(&cfg.bar.namespace, flag(args, "--center"));
-    let view = flag(args, "--month").then_some(OpenView::Month);
+    let anchor = bar_anchor::hypr::anchor(&cfg.bar.namespace, args.flag("--center"));
+    let view = args.flag("--month").then_some(OpenView::Month);
     ensure_daemon()?;
     send(&if toggle {
         Request::Toggle { anchor, view }
@@ -259,7 +372,7 @@ fn snapshot_with_data(wait: Duration) -> Result<Snapshot> {
 }
 
 fn focus_status() -> Result<i32> {
-    let (cfg, _) = Config::load();
+    let cfg = config();
     let zone = cfg.local_zone();
     let s = snapshot_with_data(Duration::from_secs(5))?;
     let n = now_secs();
@@ -319,9 +432,28 @@ fn refresh() -> Result<i32> {
 }
 
 fn agenda_cmd(days: u32, json: bool) -> Result<i32> {
-    let (cfg, _) = Config::load();
+    let cfg = config();
+    // Days past the window were never read: they are not empty.
+    let most = cfg.calendar.future_days.saturating_add(1);
+    if !(1..=most).contains(&days) {
+        return Err(anyhow!(
+            "--days takes 1 to {most} (the agenda reaches calendar.future_days ahead)"
+        ));
+    }
     let zone = cfg.local_zone();
     let s = snapshot_with_data(Duration::from_secs(cfg.calendar.timeout.max(5) + 15))?;
+    if s.source == Source::None {
+        return Err(anyhow!("no calendar is configured; see `timetable doctor`"));
+    }
+    if s.fetched_at.is_none() {
+        // Not an empty day: nothing is known about it.
+        return Err(anyhow!(
+            "{}",
+            s.error
+                .map(|e| format!("calendar unreachable: {e}"))
+                .unwrap_or_else(|| "the calendar is still being read".into())
+        ));
+    }
     let n = now_secs();
     let today = expand::local_date(n, zone);
     let mut shown = vec![];
@@ -338,10 +470,6 @@ fn agenda_cmd(days: u32, json: bool) -> Result<i32> {
             .collect();
         println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(0);
-    }
-    if s.source == Source::None {
-        println!("No calendar is configured; see `timetable doctor`.");
-        return Ok(1);
     }
     for (i, (day, evs)) in shown.iter().enumerate() {
         if i > 0 {
@@ -392,7 +520,7 @@ fn status(json: bool) -> Result<i32> {
         println!("{}", serde_json::to_string_pretty(&s)?);
         return Ok(0);
     }
-    let (cfg, _) = Config::load();
+    let cfg = config();
     let n = now_secs();
     let st = crate::bar::status(&s, &cfg, n);
     println!("{:<10}{}", "state", st.state.as_str());
@@ -407,13 +535,29 @@ fn status(json: bool) -> Result<i32> {
             crate::bar::hhmm(f.end, cfg.local_zone())
         );
     }
+    for w in &s.warnings {
+        println!("{:<10}{w}", "warning");
+    }
     if let Some(e) = &s.config_error {
         println!("\nconfig: {e}");
     }
     Ok(0)
 }
 
-fn check(ok: Option<bool>, what: &str, detail: &str) {
+/// Doctor's findings: any `Some(false)` fails it.
+#[derive(Default)]
+struct Doctor {
+    failed: bool,
+}
+
+impl Doctor {
+    fn check(&mut self, ok: Option<bool>, what: &str, detail: &str) {
+        self.failed |= ok == Some(false);
+        print_check(ok, what, detail);
+    }
+}
+
+fn print_check(ok: Option<bool>, what: &str, detail: &str) {
     let tag = match ok {
         Some(true) => "ok  ",
         Some(false) => "fail",
@@ -436,23 +580,99 @@ fn on_path(bin: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// The program `join.opener` runs, past any `NAME=value` before it.
+fn opener_program(opener: &str) -> Option<String> {
+    let line = paths::expand_command(opener);
+    line.split_whitespace()
+        .find(|w| !(w.contains('=') && !w.starts_with(['/', '.', '-'])))
+        .map(|w| w.trim_matches(['"', '\'']).to_string())
+}
+
+fn check_opener(d: &mut Doctor, cfg: &Config) {
+    let program = opener_program(&cfg.join.opener).unwrap_or_default();
+    // A path with quotes or a variable in it is the shell's to resolve.
+    if program.contains(['$', '"', '\'', '(']) {
+        d.check(None, "join.opener", &format!("{program} (not checked)"));
+        return;
+    }
+    let ok = if program.contains(['/', '\\']) {
+        std::path::Path::new(&program).exists()
+    } else {
+        !program.is_empty() && on_path(&program)
+    };
+    d.check(
+        Some(ok),
+        "join.opener",
+        &if ok {
+            format!("{program} opens Join's links")
+        } else {
+            format!("`{program}` not found")
+        },
+    );
+}
+
+/// Runs `timetable-board --version`: a board that cannot load its libraries
+/// says so here instead of on the first click.
+fn check_board(d: &mut Doctor) {
+    let local = exe()
+        .ok()
+        .and_then(|e| e.parent().map(|p| p.join("timetable-board")))
+        .filter(|p| p.exists());
+    let bin = local.unwrap_or_else(|| "timetable-board".into());
+    let out = std::process::Command::new(&bin)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .output();
+    let shown = paths::tilde(&bin);
+    match out {
+        Ok(o) if o.status.success() => {
+            let v = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            let same = v.ends_with(&format!(" {}", env!("CARGO_PKG_VERSION")));
+            d.check(
+                Some(same),
+                "drawer",
+                &if same {
+                    shown
+                } else {
+                    format!("{shown} is {v}, not {}", env!("CARGO_PKG_VERSION"))
+                },
+            );
+        }
+        Ok(o) => {
+            let err = String::from_utf8_lossy(&o.stderr);
+            d.check(
+                Some(false),
+                "drawer",
+                &format!(
+                    "{shown} does not start: {}",
+                    err.lines().next().unwrap_or("no message")
+                ),
+            );
+        }
+        Err(e) => d.check(
+            Some(false),
+            "drawer",
+            &format!("{shown}: {e} (next to timetable or on PATH)"),
+        ),
+    }
+}
+
 fn doctor() -> Result<i32> {
-    let mut failed = false;
+    let mut d = Doctor::default();
     let (cfg, err) = Config::load();
     match err {
         Some(e) => {
-            failed = true;
-            check(Some(false), "config", &e);
+            d.check(Some(false), "config", &e);
         }
         None if paths::config_file().exists() => {
-            check(Some(true), "config", &paths::tilde(&paths::config_file()))
+            d.check(Some(true), "config", &paths::tilde(&paths::config_file()))
         }
-        None => check(None, "config", "no config file, using defaults"),
+        None => d.check(None, "config", "no config file, using defaults"),
     }
     let zone = cfg.local_zone();
-    check(Some(true), "zone", zone.name());
+    d.check(Some(true), "zone", zone.name());
     match fetch::source(&cfg) {
-        Source::None => check(
+        Source::None => d.check(
             None,
             "calendar",
             "none configured; the bar is a clock (set [calendar] url_command, url or file)",
@@ -477,7 +697,7 @@ fn doctor() -> Result<i32> {
                     ),
                     (fetch::Location::Url(_), _) => "url".into(),
                 };
-                check(
+                d.check(
                     Some(true),
                     "calendar",
                     &format!(
@@ -491,26 +711,57 @@ fn doctor() -> Result<i32> {
                 );
             }
             Err(e) => {
-                failed = true;
-                check(Some(false), "calendar", &format!("{e:#}"));
+                d.check(Some(false), "calendar", &format!("{e:#}"));
             }
         },
     }
     let alive = timetable_core::transport::daemon_alive();
-    check(
-        alive.then_some(true),
-        "daemon",
-        if alive {
-            "running"
-        } else {
-            "not running (`timetable bar` or a command starts it)"
-        },
-    );
+    if alive {
+        let mine = env!("CARGO_PKG_VERSION");
+        match running_version() {
+            Some(v) if v == mine => d.check(Some(true), "daemon", &format!("running {v}")),
+            Some(v) => d.check(
+                Some(false),
+                "daemon",
+                &format!("running {v}, this is {mine}: `timetable restart`"),
+            ),
+            None => d.check(Some(false), "daemon", "does not answer"),
+        }
+    } else {
+        d.check(
+            None,
+            "daemon",
+            "not running (`timetable bar` or a command starts it)",
+        );
+    }
     if let Some(s) = alive.then(snapshot).flatten() {
         let n = now_secs();
+        if let Some(e) = &s.config_error {
+            d.check(Some(false), "daemon config", e);
+        }
+        // It ticks every couple of seconds.
+        let quiet = n - s.ticked_at as i64;
+        if quiet > 30 {
+            d.check(
+                Some(false),
+                "clock",
+                &format!("stopped {quiet} s ago: `timetable restart`"),
+            );
+        }
+        let slow = s.fetching_since.map_or(0, |t| n - t as i64);
+        if slow > cfg.calendar.timeout as i64 + 60 {
+            d.check(
+                Some(false),
+                "reading",
+                &format!("one read has taken {slow} s: `timetable restart`"),
+            );
+        }
+        for w in &s.warnings {
+            d.check(None, "calendar", w);
+        }
         let ok =
             s.source == Source::None || (s.fetched_at.is_some() && !crate::bar::stale(&s, &cfg, n));
-        check(
+        d.check(
             Some(ok),
             "agenda",
             &format!(
@@ -522,28 +773,29 @@ fn doctor() -> Result<i32> {
     }
     if cfg!(target_os = "linux") {
         match bar_anchor::hypr::socket() {
-            Some(_) => check(
+            Some(_) => d.check(
                 Some(true),
                 "Hyprland IPC",
                 "the drawer opens from the clicked clock; Join switches workspace",
             ),
-            None => check(None, "Hyprland IPC", "not found; the drawer opens centered"),
+            None => d.check(None, "Hyprland IPC", "not found; the drawer opens centered"),
         }
-        for (bin, why) in [
-            ("notify-send", "reminders and the end of a focus block"),
-            ("xdg-open", "the default opener for Join"),
-        ] {
-            check(
-                Some(on_path(bin)),
-                bin,
-                if on_path(bin) { why } else { "not on PATH" },
-            );
-        }
+        let has = on_path("notify-send");
+        d.check(
+            Some(has),
+            "notify-send",
+            if has {
+                "reminders and the end of a focus block"
+            } else {
+                "not on PATH; no notifications"
+            },
+        );
+        check_opener(&mut d, &cfg);
         match timetable_core::waybar::config_path() {
             Some(p) => {
                 let text = std::fs::read_to_string(&p).unwrap_or_default();
                 let has = text.contains("timetable bar");
-                check(
+                d.check(
                     Some(has),
                     "waybar config",
                     &format!(
@@ -557,31 +809,20 @@ fn doctor() -> Result<i32> {
                     ),
                 );
             }
-            None => check(None, "waybar config", "not found"),
+            None => d.check(None, "waybar config", "not found"),
         }
-        let board = std::env::current_exe()
-            .ok()
-            .and_then(|e| e.parent().map(|d| d.join("timetable-board")))
-            .filter(|p| p.exists());
-        match board {
-            Some(p) => check(Some(true), "drawer", &p.display().to_string()),
-            None => check(
-                None,
-                "drawer",
-                "timetable-board not next to timetable; it must be on PATH",
-            ),
-        }
+        check_board(&mut d);
     } else {
-        desktop_checks(&cfg);
+        desktop_checks(&mut d, &cfg);
     }
-    Ok(if failed { 1 } else { 0 })
+    Ok(if d.failed { 1 } else { 0 })
 }
 
 /// Windows and macOS: what stands in for the Linux desktop pieces.
-fn desktop_checks(cfg: &Config) {
+fn desktop_checks(d: &mut Doctor, cfg: &Config) {
     if cfg!(target_os = "macos") {
         let ok = on_path("osascript");
-        check(
+        d.check(
             Some(ok),
             "osascript",
             if ok {
@@ -591,31 +832,65 @@ fn desktop_checks(cfg: &Config) {
             },
         );
     } else {
-        check(
+        d.check(
             Some(true),
             "notifications",
             "Windows toasts for reminders and the end of a focus block (no Join button)",
         );
     }
-    let opener = cfg.join.opener.split_whitespace().next().unwrap_or("");
-    let ok = !opener.is_empty() && on_path(opener);
-    check(
-        Some(ok),
-        "join.opener",
-        &if ok {
-            format!("{opener} opens Join's links")
-        } else {
-            format!("`{opener}` not on PATH")
-        },
-    );
-    check(
+    check_opener(d, cfg);
+    d.check(
         None,
         "drawer",
         "not on this platform yet (it is a Linux layer-shell panel); `timetable agenda` shows the day",
     );
-    check(
+    d.check(
         None,
         "waybar",
         "not on this platform; `timetable bar` still prints the bar line as JSON",
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn unknown_flags_are_refused() {
+        let p = |a: &[&str]| Args::parse("join", &args(a), &["--dry-run"], &["--key", "--days"]);
+        assert!(p(&["--dryrun"]).is_err());
+        assert!(p(&["now"]).is_err());
+        assert!(p(&["--dry-run=yes"]).is_err());
+        assert!(p(&["--key"]).is_err());
+        let a = p(&["--dry-run", "--key", "a@1"]).unwrap();
+        assert!(a.flag("--dry-run"));
+        assert_eq!(a.value("--key"), Some("a@1"));
+        assert_eq!(p(&["--days=3"]).unwrap().value("--days"), Some("3"));
+        assert_eq!(p(&[]).unwrap(), Args::default());
+    }
+
+    #[test]
+    fn help_never_runs_the_command() {
+        for cmd in ["join", "calendar", "daemon", "bar", "restart", "refresh"] {
+            assert_eq!(run(&args(&[cmd, "--help"])).unwrap(), 0);
+            assert_eq!(run(&args(&[cmd, "-h"])).unwrap(), 0);
+            assert!(run(&args(&[cmd, "--nonsense"])).is_err());
+        }
+    }
+
+    #[test]
+    fn the_opener_is_the_program_that_runs() {
+        let p = |o: &str| opener_program(o).unwrap_or_default();
+        assert_eq!(p("xdg-open"), "xdg-open");
+        assert_eq!(
+            p("google-chrome-stable --profile-directory=\"Profile 1\""),
+            "google-chrome-stable"
+        );
+        assert_eq!(p("BROWSER=x firefox --new-tab"), "firefox");
+        assert_eq!(p(""), "");
+    }
 }

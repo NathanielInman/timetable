@@ -132,6 +132,11 @@ timetable doctor
 Reminders need `notify-send` (libnotify) and Join opens links with
 `xdg-open`.
 
+After an upgrade, `timetable restart` swaps the running daemon and drawer
+for the installed ones (`timetable doctor` says when they differ). Coming
+from 0.2 or older, stop the old ones first:
+`pkill -x timetable-board; pkill -f 'timetable daemon'`.
+
 ### Windows and macOS
 
 The daemon, the calendar, reminders, focus blocks, Join and every command
@@ -270,7 +275,8 @@ hl.bind(mod .. " + SHIFT + F", hl.dsp.exec_cmd("~/.local/bin/timetable focus tog
 | `timetable agenda [--days N] [--json]` | Today (and more days) as text |
 | `timetable refresh` | Read the calendar now, and run `url_command` again |
 | `timetable status [--json]` | The state, the agenda's age, the zones |
-| `timetable doctor` | Checks the config, the calendar, the daemon, Hyprland, `notify-send`, `xdg-open`, waybar and the drawer |
+| `timetable doctor` | Checks the config, the calendar, the daemon, Hyprland, `notify-send`, the opener, waybar and the drawer; exits 1 when something is broken |
+| `timetable restart` | Starts the installed daemon and drawer afresh, after an upgrade |
 | `timetable daemon` | The daemon in the foreground |
 
 Join opens what the bar calls for: the meeting that just started, then the
