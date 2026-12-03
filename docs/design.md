@@ -200,15 +200,19 @@ few.
 Google's `X-GOOGLE-CONFERENCE`, then a meeting URL in the description,
 then a location that is a bare URL (kind `link`). A location link wins
 over Google's own conference because an invite with a pasted Zoom link
-often also gets an automatic Meet. Meeting URLs are recognized by host:
+often also gets an automatic Meet. HTML character references are decoded
+first (`&amp;` between a link's parameters), schemes count in any case, a
+location may leave the scheme out, and an address wrapped by Google,
+Outlook's safelinks or urldefense is recognized by where it leads. Meeting
+URLs are recognized by host:
 
 | Kind | Hosts |
 |---|---|
-| `zoom` | `zoom.us`, `*.zoom.us`, `zoomgov.com` with `/j/`, `/my/`, `/w/` or `/s/` |
+| `zoom` | `zoom.us`, `*.zoom.us`, `zoomgov.com` with `/j/`, `/my/`, `/w/`, `/wc/` or `/s/` |
 | `meet` | `meet.google.com/<code>` |
-| `teams` | `teams.microsoft.com`, `teams.live.com` meeting paths |
+| `teams` | `teams.microsoft.com`, `teams.microsoft.us`, `teams.live.com` meeting paths (not a channel or a chat) |
 | `slack` | `*.slack.com` paths containing `huddle` |
-| `webex` | `*.webex.com` |
+| `webex` | `*.webex.com` sites with a path (not `help`, `www`, `developer` or `status`) |
 | `whereby` | `whereby.com` |
 
 A URL ends at whitespace, `<`, `>`, quotes or `]`, and loses trailing
@@ -288,8 +292,8 @@ Google's page for an event is
 URL-safe base64 (unpadded) of `<event id> <calendar id>`. The event id is
 the UID without `@google.com`; an occurrence of a recurring event adds
 `_` and its original start (`recur`, the `RECURRENCE-ID` when it moved)
-in UTC as `20261111T153000Z`, or as the local date `20261111` when it is
-all day. The calendar id is the owner the reader settled on (see iCal
+in UTC as `20261111T153000Z`, or as the date `20261111` when that start
+was one (an all-day series, whatever the instance became). The calendar id is the owner the reader settled on (see iCal
 handling), known after the first read of a session. An event Google did
 not create (an invitation from another calendar keeps its sender's UID)
 or one read before the calendar id opens on its day,
