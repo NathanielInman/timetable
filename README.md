@@ -113,7 +113,7 @@ shows is the day the month outlines.
 
 ## Install
 
-Timetable is at 0.2. It runs on Linux with Wayland, and Hyprland gets the
+Timetable is at 0.3. It runs on Linux with Wayland, and Hyprland gets the
 exact-icon anchoring and the workspace switch. Packages come later; for now
 grab a tarball from the [releases](https://github.com/NathanielInman/timetable/releases)
 (it needs glibc 2.39 or newer, GTK 4.12 or newer and gtk4-layer-shell) or
