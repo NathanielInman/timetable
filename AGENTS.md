@@ -54,7 +54,9 @@ The repo is public; calendars are not.
 The machine you work on may run an installed Timetable. Point a dev build
 somewhere else with `TIMETABLE_RUNTIME_DIR`, `TIMETABLE_STATE_DIR` and
 `TIMETABLE_CACHE_DIR`, and `TIMETABLE_CONFIG_DIR` for a test config with
-`[calendar] file = ...` and `[reminders] minutes = []`.
+`[calendar] file = ...` and `[reminders] minutes = []`. A dev drawer also
+needs `BAR_ANCHOR_RUNTIME_DIR`, or it closes the installed apps' drawers.
+Keep the runtime directory's path short: a socket path has about 100 bytes.
 
 ## Rules
 

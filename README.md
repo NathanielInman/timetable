@@ -116,10 +116,11 @@ shows is the day the month outlines.
 Timetable is at 0.2. It runs on Linux with Wayland, and Hyprland gets the
 exact-icon anchoring and the workspace switch. Packages come later; for now
 grab a tarball from the [releases](https://github.com/NathanielInman/timetable/releases)
-or build from source:
+(it needs glibc 2.39 or newer, GTK 4.12 or newer and gtk4-layer-shell) or
+build from source with git and Rust 1.92 or newer:
 
 ```sh
-# Arch: the drawer's libraries
+# Arch: the drawer's libraries, for the tarball too
 sudo pacman -S --needed gtk4 gtk4-layer-shell
 
 git clone https://github.com/NathanielInman/timetable
@@ -399,11 +400,13 @@ needed.
 cargo test --workspace
 # A dev daemon that leaves an installed one alone:
 export TIMETABLE_RUNTIME_DIR=/tmp/tt-dev/run TIMETABLE_STATE_DIR=/tmp/tt-dev/state \
-       TIMETABLE_CACHE_DIR=/tmp/tt-dev/cache TIMETABLE_CONFIG_DIR=/tmp/tt-dev/config
+       TIMETABLE_CACHE_DIR=/tmp/tt-dev/cache TIMETABLE_CONFIG_DIR=/tmp/tt-dev/config \
+       BAR_ANCHOR_RUNTIME_DIR=/tmp/tt-dev/bar   # or the installed apps' drawers close
 mkdir -p /tmp/tt-dev/config
-printf '[calendar]\nfile = "%s"\n[join]\nworkspace = ""\nopener = "echo"\n' \
+printf '[calendar]\nfile = "%s"\n[reminders]\nminutes = []\n[join]\nworkspace = ""\nopener = "echo"\n' \
   "$PWD/crates/timetable-core/fixtures/edge-cases.ics" > /tmp/tt-dev/config/config.toml
-cargo build && target/debug/timetable daemon &
+cargo build
+target/debug/timetable daemon &
 target/debug/timetable agenda --days 14
 target/debug/timetable toggle --center
 ```
