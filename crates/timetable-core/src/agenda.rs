@@ -116,6 +116,18 @@ pub fn remaining_today(events: &[Event], now: i64, zone: Tz) -> Vec<&Event> {
         .collect()
 }
 
+/// Meetings that started less than `bar.now_minutes` ago, latest start
+/// first, even one already over: a meeting without a length is as much a
+/// meeting to join.
+fn starting<'a>(events: &'a [Event], now: i64, cfg: &Config) -> Vec<&'a Event> {
+    let mut v: Vec<&Event> = events
+        .iter()
+        .filter(|e| e.meeting() && e.start <= now && now < e.start + cfg.bar.now_minutes * 60)
+        .collect();
+    v.sort_by_key(|e| std::cmp::Reverse(e.start));
+    v
+}
+
 /// What the bar shows. `joined` holds the keys of events Join opened: they
 /// are never `soon` or `now`, since the meeting is already open. Your own
 /// time is never `soon`, `now`, `in` or `next`; it is `own` when nothing
@@ -141,10 +153,7 @@ pub fn status(
         free_until: None,
     };
     let open = |e: &Event| joined.contains(&e.key());
-    if let Some(c) = cur
-        .iter()
-        .find(|e| now < e.start + b.now_minutes * 60 && !open(e))
-    {
+    if let Some(c) = starting(events, now, cfg).into_iter().find(|e| !open(e)) {
         return make(State::Now, Some(c));
     }
     if focus.is_some_and(|f| f.running(now)) {
@@ -352,19 +361,19 @@ impl FocusPlan {
 }
 
 /// A block from `now` until `focus.lead` minutes before the next event
-/// today, or `focus.minutes` long when nothing else is on today. `Err`
-/// says why no block fits.
+/// today, or `focus.minutes` long when nothing else is on today (and never
+/// into a meeting just past midnight). `Err` says why no block fits.
 pub fn focus_plan(events: &[Event], now: i64, cfg: &Config, zone: Tz) -> Result<FocusPlan, String> {
     let f = &cfg.focus;
     let today = local_date(now, zone);
-    let next = upcoming(events, now).filter(|n| local_date(n.start, zone) == today);
     // On a whole minute, so the block ends when the clock turns: the
     // length rounds up to it, a deadline before an event rounds down.
     let up = |t: i64| (t + 59).div_euclid(60) * 60;
-    let mut end = match next {
-        Some(n) => (n.start - f.lead * 60).div_euclid(60) * 60,
-        None => up(now + f.minutes * 60),
-    };
+    let free = up(now + f.minutes * 60);
+    let until = |n: &Event| (n.start - f.lead * 60).div_euclid(60) * 60;
+    let next =
+        upcoming(events, now).filter(|n| local_date(n.start, zone) == today || until(n) < free);
+    let mut end = next.map_or(free, until);
     if f.max > 0 && end > now + f.max * 60 {
         end = up(now + f.max * 60);
     }
@@ -398,30 +407,60 @@ pub fn clamp_focus(focus: Focus, events: &[Event], now: i64, cfg: &Config) -> Fo
     Focus { end, ..focus }
 }
 
-/// The meeting Join opens: the one running (or starting within
-/// `bar.soon_minutes`) with a link, latest start first, else the next one
-/// today with a link.
-pub fn join_target<'a>(events: &'a [Event], now: i64, cfg: &Config, zone: Tz) -> Option<&'a Event> {
-    let soon = cfg.bar.soon_minutes * 60;
-    let mut live: Vec<&Event> = events
+/// The meeting Join opens: the one the bar calls for. Of meetings with a
+/// link, the first of these: one that just started and is not joined yet
+/// (latest start first), the next to start within `bar.soon_minutes` and
+/// not joined, one running (one not joined first), one joined early, and
+/// the next one today. Your own time is never joined, and while the bar
+/// calls for a meeting without a link nothing hours away stands in for it.
+/// `Err` says why there is none.
+pub fn join_target<'a>(
+    events: &'a [Event],
+    now: i64,
+    joined: &[String],
+    cfg: &Config,
+    zone: Tz,
+) -> Result<&'a Event, String> {
+    let open = |e: &Event| joined.contains(&e.key());
+    let linked = |e: &&Event| e.link.is_some();
+    let started = starting(events, now, cfg);
+    let mut soon: Vec<&Event> = events
         .iter()
-        .filter(|e| e.timed() && e.link.is_some() && e.start - soon <= now && now < e.end)
+        .filter(|e| e.meeting() && e.start > now && e.start - now <= cfg.bar.soon_minutes * 60)
         .collect();
-    // A meeting about to start beats the tail of the one before it.
-    live.sort_by_key(|e| {
-        let starting = e.start > now;
-        (std::cmp::Reverse(starting), std::cmp::Reverse(e.start))
-    });
-    if let Some(e) = live.first() {
-        return Some(e);
+    soon.sort_by_key(|e| e.start);
+    let mut running: Vec<&Event> = current(events, now)
+        .into_iter()
+        .filter(|e| !e.own)
+        .chain(started.iter().copied())
+        .collect();
+    running.sort_by_key(|e| (open(e), std::cmp::Reverse(e.start)));
+    let found = started
+        .iter()
+        .copied()
+        .filter(linked)
+        .find(|e| !open(e))
+        .or_else(|| soon.iter().copied().filter(linked).find(|e| !open(e)))
+        .or_else(|| running.iter().copied().find(linked))
+        .or_else(|| soon.iter().copied().find(linked));
+    if let Some(e) = found {
+        return Ok(e);
+    }
+    if let Some(e) = started
+        .iter()
+        .chain(&soon)
+        .find(|e| !open(e))
+        .or(running.first())
+    {
+        return Err(format!("{} has no meeting link", e.title_or_default()));
     }
     let today = local_date(now, zone);
     events
         .iter()
-        .filter(|e| {
-            e.timed() && e.link.is_some() && e.start > now && local_date(e.start, zone) == today
-        })
+        .filter(|e| e.meeting() && e.start > now && local_date(e.start, zone) == today)
+        .filter(linked)
         .min_by_key(|e| e.start)
+        .ok_or_else(|| "no meeting with a link is on now or later today".into())
 }
 
 /// A reminder that should go out now.
@@ -737,12 +776,91 @@ mod tests {
     #[test]
     fn join_prefers_the_meeting_about_to_start() {
         let cfg = Config::default();
-        let t = |now: &str| join_target(&day(), at(now), &cfg, Chicago).map(|e| e.title.clone());
+        let t = |now: &str| {
+            join_target(&day(), at(now), &[], &cfg, Chicago)
+                .ok()
+                .map(|e| e.title.clone())
+        };
         assert_eq!(t("09:45").as_deref(), Some("1:1"));
         assert_eq!(t("11:00").as_deref(), Some("Standup"));
         assert_eq!(t("13:55").as_deref(), Some("Sprint review"));
         // The interview has no link and nothing with one is left.
         assert_eq!(t("16:40"), None);
+    }
+
+    #[test]
+    fn join_opens_what_the_bar_calls_for() {
+        let cfg = Config::default();
+        let t = |evs: &[Event], now: &str, joined: &[&Event]| {
+            let joined: Vec<String> = joined.iter().map(|e| e.key()).collect();
+            let s = status(evs, at(now), None, &joined, true, true, &cfg, Chicago);
+            let j = join_target(evs, at(now), &joined, &cfg, Chicago);
+            if matches!(s.state, State::Now | State::Soon) {
+                let bar = s.event.unwrap();
+                if bar.link.is_some() {
+                    assert_eq!(j.as_ref().unwrap().title, bar.title, "{now}");
+                }
+            }
+            j.map(|e| e.title.clone())
+        };
+        let a = ev("A", "10:00", "10:10", true);
+        let b = ev("B", "10:10", "10:40", true);
+        let d = [a.clone(), b.clone()];
+        assert_eq!(t(&d, "10:01", &[]).unwrap(), "A");
+        assert_eq!(t(&d, "10:04", &[]).unwrap(), "A");
+        assert_eq!(t(&d, "10:06", &[]).unwrap(), "B");
+        assert_eq!(t(&d, "10:04", &[&a]).unwrap(), "B");
+        let d = [a.clone(), ev("B", "10:05", "10:30", true)];
+        assert_eq!(t(&d, "09:56", &[]).unwrap(), "A");
+        assert_eq!(t(&d, "10:01", &[]).unwrap(), "A");
+        // Two at once, one joined.
+        let d = [a.clone(), ev("B", "10:00", "10:30", true)];
+        assert_eq!(t(&d, "10:02", &[&a]).unwrap(), "B");
+        // Own time never takes the click, whatever link it carries.
+        let mut own = ev("Own", "10:10", "10:30", true);
+        own.own = true;
+        assert_eq!(t(&[a.clone(), own.clone()], "10:02", &[]).unwrap(), "A");
+        assert!(t(&[own], "10:12", &[]).is_err());
+        // No link now: not the meeting six hours away.
+        let d = [
+            ev("A", "10:00", "10:30", false),
+            ev("B", "16:00", "16:30", true),
+        ];
+        assert!(t(&d, "10:02", &[]).unwrap_err().contains("A has no"));
+        assert_eq!(t(&d, "10:40", &[]).unwrap(), "B");
+        // Rejoining the one already open.
+        let d = [a.clone()];
+        assert_eq!(t(&d, "10:08", &[&a]).unwrap(), "A");
+    }
+
+    #[test]
+    fn a_meeting_without_a_length_still_calls() {
+        let cfg = Config::default();
+        let d = [
+            ev("Call", "14:00", "14:00", true),
+            ev("Later", "16:00", "16:30", true),
+        ];
+        let s = |now: &str| status(&d, at(now), None, &[], true, true, &cfg, Chicago);
+        assert_eq!(s("13:55").state, State::Soon);
+        assert_eq!(s("14:00").state, State::Now);
+        assert_eq!(s("14:04").state, State::Now);
+        assert_eq!(s("14:05").state, State::Free);
+        let j = join_target(&d, at("14:02"), &[], &cfg, Chicago).unwrap();
+        assert_eq!(j.title, "Call");
+    }
+
+    #[test]
+    fn a_focus_block_stops_for_a_meeting_past_midnight() {
+        let cfg = Config::default();
+        let mut late = ev("Late call", "00:10", "00:40", true);
+        late.start += 86400;
+        late.end += 86400;
+        let p = focus_plan(&[late.clone()], at("23:40"), &cfg, Chicago).unwrap();
+        assert_eq!(p.end, at("23:40") + 28 * 60);
+        assert_eq!(p.before.unwrap().title, "Late call");
+        // Far enough into tomorrow, it changes nothing.
+        let p = focus_plan(&[late], at("22:00"), &cfg, Chicago).unwrap();
+        assert_eq!((p.minutes(), p.before), (50, None));
     }
 
     #[test]

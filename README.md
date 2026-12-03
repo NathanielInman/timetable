@@ -273,9 +273,10 @@ hl.bind(mod .. " + SHIFT + F", hl.dsp.exec_cmd("~/.local/bin/timetable focus tog
 | `timetable doctor` | Checks the config, the calendar, the daemon, Hyprland, `notify-send`, `xdg-open`, waybar and the drawer |
 | `timetable daemon` | The daemon in the foreground |
 
-Join picks the meeting with a link that is running or starts within
-`bar.soon_minutes` (the one about to start wins over the tail of the one
-before it), else the next one today with a link.
+Join opens what the bar calls for: the meeting that just started, then the
+next one within `bar.soon_minutes`, then one that's running, else the next
+one today with a link. It skips the ones you already joined and your own
+time, and when the bar calls for a meeting without a link it says so.
 
 ## Config
 

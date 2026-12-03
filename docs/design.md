@@ -234,7 +234,7 @@ event that is not your own time:
 
 | State | When | Text |
 |---|---|---|
-| `now` | A timed event started less than `bar.now_minutes` (5) ago | `icon_now Standup · Join` (`· now` without a link) |
+| `now` | A timed event started less than `bar.now_minutes` (5) ago, over already or not (some have no length) | `icon_now Standup · Join` (`· now` without a link) |
 | `focus` | A focus block is running | `icon_focus Focus 23:14` |
 | `offline` | A calendar is set but has never been read | the clock with a dim `icon_offline` |
 | `soon` | The next timed event starts within `bar.soon_minutes` (10) | `icon_event Standup in 7m` |
@@ -264,10 +264,14 @@ last error. Text and tooltip are escaped for Pango markup.
 
 `timetable join` (middle-click), the drawer's Join button and `j`, and a
 reminder's Join button all ask the daemon. The target is the event named by
-key (`uid@start`, from the drawer and reminders), else `agenda::join_target`:
-a timed event with a link that is running or starts within
-`bar.soon_minutes`, the one about to start first and then the latest
-started; else the next one today with a link.
+key (`uid@start`, from the drawer and reminders), else
+`agenda::join_target`, which follows the bar. Of meetings with a link, the
+first of these: one that started within `bar.now_minutes` and is not
+joined (latest start first), the next to start within `bar.soon_minutes`
+and not joined, one running (one not joined first, then the latest
+started), one joined early, and the next one today. Your own time is never
+joined without its key, whatever link it carries. When the bar calls for a
+meeting without a link, Join says so instead of opening one hours away.
 
 The daemon closes the drawer first if it is open (while a layer surface
 holds the keyboard exclusively, Hyprland keeps its workspace focused and
@@ -309,7 +313,8 @@ would open.
 `timetable focus start|stop|toggle` (and the drawer's button and `f`).
 `agenda::focus_plan` starts now and ends `focus.lead` (2) minutes before
 the next timed event today, or after `focus.minutes` (50) when nothing else
-is on today, capped at `focus.max` when that is set, and rounded down to a
+is on today (earlier when a meeting just past midnight would cut into it),
+capped at `focus.max` when that is set, and rounded down to a
 whole minute. A block shorter than `focus.min` (5) is refused with the
 reason.
 

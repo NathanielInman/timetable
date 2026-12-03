@@ -235,6 +235,6 @@ fn edge_case_day() {
     );
     assert_eq!(s.state, agenda::State::Free);
     assert_eq!(s.free_until, Some(at("2026-11-10 14:00")));
-    let j = agenda::join_target(&ev, at("2026-11-10 13:55"), &cfg, Chicago).unwrap();
+    let j = agenda::join_target(&ev, at("2026-11-10 13:55"), &[], &cfg, Chicago).unwrap();
     assert_eq!(j.title, "Sprint review");
 }

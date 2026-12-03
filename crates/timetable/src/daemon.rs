@@ -517,7 +517,9 @@ fn do_join(d: &Shared, key: Option<&str>, dry_run: bool) -> Result<String, Strin
         let zone = st.cfg.local_zone();
         let target = match key {
             Some(k) => st.events.iter().find(|e| e.key() == k).cloned(),
-            None => agenda::join_target(&st.events, n, &st.cfg, zone).cloned(),
+            None => agenda::join_target(&st.events, n, &st.joined, &st.cfg, zone)
+                .ok()
+                .cloned(),
         };
         (st.cfg.clone(), target)
     };
