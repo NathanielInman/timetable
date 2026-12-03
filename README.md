@@ -355,8 +355,9 @@ from = "waybar"        # or "none" for the built-in theme
 # font = "JetBrains Mono"
 ```
 
-A typo in the config falls back to the defaults, and the drawer and
-`timetable doctor` say what is wrong. `~/.config/timetable/style.css`
+A typo in the config keeps the last good one running (or the defaults, if
+there was none), and the bar's tooltip, the drawer and `timetable doctor`
+say what is wrong. `~/.config/timetable/style.css`
 overrides any part of the drawer's look; redefining one of the
 `@define-color tt_*` tokens in [style.css](crates/timetable-board/src/style.css)
 recolors everything that uses it.

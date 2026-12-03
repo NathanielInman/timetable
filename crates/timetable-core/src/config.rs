@@ -2,6 +2,8 @@
 //! missing file gives a working clock, and one `[calendar]` key adds the
 //! agenda.
 
+use crate::text::hide_addresses;
+use chrono::format::{Item, StrftimeItems};
 use chrono::NaiveTime;
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
@@ -332,14 +334,31 @@ fn hhmm(s: &str) -> Option<NaiveTime> {
 
 impl Config {
     pub fn parse(text: &str) -> Result<Config, String> {
-        let c: Config =
-            toml::from_str(text).map_err(|e| e.to_string().trim().replace('\n', " "))?;
-        c.check()?;
+        let c: Config = toml::from_str(text).map_err(|e| {
+            // Never the error's own text: it quotes the line, and the line
+            // may hold the calendar's address.
+            let line = e
+                .span()
+                .and_then(|s| text.get(..s.start))
+                .map(|before| format!("line {}: ", before.matches('\n').count() + 1))
+                .unwrap_or_default();
+            hide_addresses(&format!("{line}{}", e.message().trim().replace('\n', " ")))
+        })?;
+        c.check().map_err(|e| hide_addresses(&e))?;
         Ok(c)
     }
 
     /// Values serde cannot check.
     fn check(&self) -> Result<(), String> {
+        if StrftimeItems::new(&self.clock.format).any(|i| i == Item::Error) {
+            return Err(format!(
+                "clock.format: `{}` is not a strftime format chrono knows",
+                self.clock.format
+            ));
+        }
+        if self.calendar.file.contains("://") {
+            return Err("calendar.file is a path; an address goes in calendar.url".into());
+        }
         if !self.clock.zone.is_empty() && self.clock.zone.parse::<Tz>().is_err() {
             return Err(format!("clock.zone: unknown zone `{}`", self.clock.zone));
         }
@@ -359,8 +378,64 @@ impl Config {
                 self.calendar.week_start
             ));
         }
-        if self.drawer.width <= 0.0 {
+        let d = &self.drawer;
+        if !(d.width > 0.0 && d.width.is_finite()) {
             return Err("drawer.width must be above 0".into());
+        }
+        if !(d.max_height > 0.0 && d.max_height <= 1.0) {
+            return Err("drawer.max_height must be above 0 and at most 1".into());
+        }
+        if !(d.gap >= 0.0 && d.gap.is_finite()) {
+            return Err("drawer.gap must be 0 or more".into());
+        }
+        // Minutes far past a day, or before the epoch, are typing mistakes.
+        let week = 7 * 24 * 60;
+        for (k, v, least) in [
+            ("bar.next_minutes", self.bar.next_minutes, 0),
+            ("bar.soon_minutes", self.bar.soon_minutes, 0),
+            ("bar.now_minutes", self.bar.now_minutes, 0),
+            ("focus.minutes", self.focus.minutes, 1),
+            ("focus.lead", self.focus.lead, 0),
+            ("focus.max", self.focus.max, 0),
+            ("focus.min", self.focus.min, 0),
+            ("day.min_gap", self.day.min_gap, 1),
+            (
+                "calendar.refresh",
+                i64::try_from(self.calendar.refresh).unwrap_or(i64::MAX),
+                1,
+            ),
+            (
+                "calendar.timeout",
+                i64::try_from(self.calendar.timeout).unwrap_or(i64::MAX),
+                1,
+            ),
+        ] {
+            if v < least || v > week {
+                return Err(format!("{k} must be from {least} to {week}"));
+            }
+        }
+        if self.reminders.minutes.iter().any(|m| *m < 0 || *m > week) {
+            return Err(format!("reminders.minutes must be from 0 to {week}"));
+        }
+        if self.calendar.past_days > 366 || self.calendar.future_days > 366 {
+            return Err("calendar.past_days and future_days must be at most 366".into());
+        }
+        if !matches!(self.theme.from.as_str(), "waybar" | "none") {
+            return Err(format!(
+                "theme.from: `{}` is not waybar or none",
+                self.theme.from
+            ));
+        }
+        if let Some(a) = &self.theme.accent {
+            let a = a.trim();
+            let hex = a.strip_prefix('#').is_some_and(|h| {
+                matches!(h.len(), 3 | 6 | 8) && h.bytes().all(|b| b.is_ascii_hexdigit())
+            });
+            if !hex && !(a.starts_with("rgb") && a.ends_with(')')) {
+                return Err(
+                    "theme.accent must be #rgb, #rrggbb, #rrggbbaa, rgb() or rgba()".into(),
+                );
+            }
         }
         if self.day_span().0 >= self.day_span().1 {
             return Err("day.start must be before day.end".into());
@@ -370,13 +445,23 @@ impl Config {
 
     /// The config and, when the file is broken, why (the defaults are used).
     pub fn load() -> (Config, Option<String>) {
+        match Config::read() {
+            Ok(c) => (c, None),
+            Err(e) => (Config::default(), Some(e)),
+        }
+    }
+
+    /// The config as the file has it now; none is the defaults.
+    pub fn read() -> Result<Config, String> {
         let path = crate::paths::config_file();
-        match std::fs::read_to_string(&path) {
-            Ok(text) => match Config::parse(&text) {
-                Ok(c) => (c, None),
-                Err(e) => (Config::default(), Some(format!("{}: {e}", path.display()))),
+        let why = |e: String| format!("{}: {e}", crate::paths::tilde(&path));
+        match std::fs::read(&path) {
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(text) => Config::parse(text.trim_start_matches('\u{feff}')).map_err(why),
+                Err(_) => Err(why("not UTF-8 text".into())),
             },
-            Err(_) => (Config::default(), None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+            Err(e) => Err(why(e.to_string())),
         }
     }
 
@@ -472,6 +557,53 @@ mod tests {
         assert!(Config::parse("[day]\nstart = \"18:00\"\nend = \"08:00\"\n").is_err());
         assert!(Config::parse("[drawer]\nwidth = 0\n").is_err());
         assert!(Config::parse("[calendar]\nweek_start = \"Monday\"\n").is_err());
+    }
+
+    #[test]
+    fn values_out_of_range_are_errors() {
+        for bad in [
+            "[clock]\nformat = \"%H:%\"\n",
+            "[clock]\nformat = \"%Q\"\n",
+            "[clock]\nformat = \"%^a\"\n",
+            "[calendar]\nfile = \"https://example.com/a.ics\"\n",
+            "[calendar]\nrefresh = 0\n",
+            "[calendar]\nfuture_days = 100000\n",
+            "[drawer]\nmax_height = -3\n",
+            "[drawer]\ngap = -1\n",
+            "[focus]\nminutes = -10\n",
+            "[bar]\nsoon_minutes = -1\n",
+            "[reminders]\nminutes = [-5]\n",
+            "[theme]\nfrom = \"Waybar\"\n",
+            "[theme]\naccent = \"teal\"\n",
+        ] {
+            assert!(Config::parse(bad).is_err(), "{bad}");
+        }
+        for ok in [
+            "[theme]\nfrom = \"none\"\naccent = \"#88c0d0\"\n",
+            "[theme]\naccent = \"rgba(1, 2, 3, 0.5)\"\n",
+            "[clock]\nformat = \"%A %-d %B %Y %I:%M %p %Z\"\n",
+            "[reminders]\nminutes = [0]\n",
+        ] {
+            assert!(Config::parse(ok).is_ok(), "{ok}");
+        }
+    }
+
+    #[test]
+    fn an_error_never_carries_the_address() {
+        for bad in [
+            "[calendar]\nurl = \"https://x.example/ical/private-S3CR3T/basic.ics\n",
+            "[calendar]\nuri = \"https://x.example/ical/private-S3CR3T/basic.ics\"\n",
+            "[calendar]\nurl = https://x.example/ical/private-S3CR3T/basic.ics\n",
+            "[calendar]\nurl = \"https://x.example/ical/private-S3CR3T/basic.ics\" x\n",
+            "[calendar]\nrefresh = \"https://x.example/ical/private-S3CR3T/basic.ics\"\n",
+            "[calendar]\nfile = \"https://x.example/ical/private-S3CR3T/basic.ics\"\n",
+            "https://x.example/ical/private-S3CR3T/basic.ics\n",
+        ] {
+            let e = Config::parse(bad).unwrap_err();
+            assert!(!e.contains("S3CR3T") && !e.contains("x.example"), "{e}");
+        }
+        let e = Config::parse("[bar]\nmax_chars = 3\nmax_char = 3\n").unwrap_err();
+        assert!(e.starts_with("line 3: ") && e.contains("max_char"), "{e}");
     }
 
     #[test]

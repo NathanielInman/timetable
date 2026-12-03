@@ -566,10 +566,24 @@ Unix seconds. It never contains the address.
 | `theme.accent` | none | Overrides the accent color |
 | `theme.font` | none | Overrides the font family |
 
-Unknown keys, unknown zones and times that are not `HH:MM` are errors: the
-defaults are used and the drawer and `timetable doctor` say what is wrong.
-The daemon rereads the config within 2 seconds of a change, and a change to
-`[calendar]` or `clock.zone` reads the calendar again.
+Unknown keys, unknown zones, a `clock.format` chrono does not know, times
+that are not `HH:MM`, values out of range and a config that is not UTF-8
+are errors. While the daemon runs it keeps the last good config; started
+with a broken one it uses the defaults. Either way the bar gets the class
+`config-error` and its tooltip, the drawer and `timetable doctor` say what
+is wrong, by line and without quoting it: the line may hold the calendar's
+address. The daemon rereads the config within 2 seconds of a change, and a
+change to `[calendar]` or `clock.zone` reads the calendar again.
+
+## Commands
+
+Every command refuses a flag it does not know, and `--help` anywhere prints
+the help and does nothing else. `agenda --days` takes 1 to
+`calendar.future_days` + 1, and fails when the calendar was never read.
+`doctor` exits 1 when anything it checks fails: the config, the calendar,
+the daemon (its version, its clock, a read that hangs), the agenda,
+`notify-send`, the program `join.opener` runs, the waybar config, and
+whether `timetable-board` starts and is the same version.
 
 ## Keyboard
 

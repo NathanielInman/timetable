@@ -41,8 +41,9 @@ The repo is public; calendars are not.
   location, address, UID and URL is replaced with a placeholder.
 - The calendar's address is a password. It lives in the daemon's memory
   only: never log it, cache it, print it or put it in an error.
-  `fetch::redact` scrubs it from anything that might carry it, and
-  `Location`'s `Debug` hides it. Test with `broker exec
+  `fetch::redact` and `text::hide_addresses` scrub it from anything that
+  might carry it, a config error never quotes its line, a panic's message is
+  never printed, and `Location`'s `Debug` hides it. Test with `broker exec
   TIMETABLE_ICAL_URL -- ...`, never by pasting it.
 - Never join a real meeting while testing. Use a fixture event with a
   harmless link, `join --dry-run`, or a dev config whose `join.opener`

@@ -48,6 +48,25 @@ pub fn escape(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
+/// Replaces every address (anything with `://` in it) in a message from
+/// elsewhere, such as a command's stderr: one may be the calendar's.
+pub fn hide_addresses(s: &str) -> String {
+    let edge = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>');
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find("://") {
+        let start = rest[..i].rfind(edge).map_or(0, |j| {
+            j + rest[j..].chars().next().map_or(1, char::len_utf8)
+        });
+        let end = rest[i..].find(edge).map_or(rest.len(), |j| i + j);
+        out.push_str(&rest[..start]);
+        out.push_str("<address>");
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// A span of minutes: `7m`, `1h 05m`.
 pub fn minutes(m: i64) -> String {
     let m = m.max(0);
@@ -139,5 +158,19 @@ mod tests {
         assert_eq!(countdown(3723), "1:02:03");
         assert_eq!(ago(30), "just now");
         assert_eq!(ago(150), "2 min ago");
+    }
+
+    #[test]
+    fn addresses_are_hidden() {
+        assert_eq!(
+            hide_addresses("GET https://o.example/S3CR3T/cal.ics: refused"),
+            "GET <address> refused"
+        );
+        assert_eq!(
+            hide_addresses("url = \"webcal://x/y\" and 'http://z'"),
+            "url = \"<address>\" and '<address>'"
+        );
+        assert_eq!(hide_addresses("nothing here"), "nothing here");
+        assert_eq!(hide_addresses("\u{e9}\u{a0}x://y"), "\u{e9}\u{a0}<address>");
     }
 }
