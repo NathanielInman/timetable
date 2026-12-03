@@ -3,6 +3,7 @@ name = "timetable-board"
 description = "Timetable drawer: the GTK4 layer-shell panel"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true

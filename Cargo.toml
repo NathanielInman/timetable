@@ -5,6 +5,8 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.2.0"
 edition = "2021"
+# gtk4 0.11 needs it.
+rust-version = "1.92"
 license = "MIT"
 repository = "https://github.com/NathanielInman/timetable"
 authors = ["Nathaniel Inman"]
