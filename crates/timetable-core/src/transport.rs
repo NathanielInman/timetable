@@ -59,6 +59,20 @@ pub fn daemon_alive() -> bool {
     connect().is_ok()
 }
 
+/// Which file the socket is. When it changes (the runtime directory was
+/// cleaned, another daemon bound its own) nothing can reach the daemon that
+/// bound the old one. `None` where that cannot be told.
+pub fn socket_identity() -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::symlink_metadata(crate::paths::socket_path()).ok()?;
+        Some((m.dev(), m.ino()))
+    }
+    #[cfg(windows)]
+    None
+}
+
 pub struct Listener {
     #[cfg(unix)]
     inner: std::os::unix::net::UnixListener,
@@ -136,12 +150,16 @@ impl Incoming {
         {
             use std::io::Read;
             let mut s = self.stream;
-            s.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
             // Byte by byte, so nothing after the token is read away from
             // the request reader.
             let mut line = Vec::new();
             let mut b = [0u8; 1];
             while line.len() < 256 {
+                // For the whole line, however slowly it drips in.
+                let left = deadline.checked_duration_since(std::time::Instant::now())?;
+                s.set_read_timeout(Some(left.max(Duration::from_millis(1))))
+                    .ok()?;
                 if s.read(&mut b).ok()? == 0 {
                     return None;
                 }

@@ -90,6 +90,8 @@ pub enum Request {
     Focus {
         action: FocusAction,
     },
+    /// Stops the daemon and the drawer (`timetable restart`, an upgrade).
+    Quit,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -145,6 +147,8 @@ pub enum Event {
         view: Option<OpenView>,
     },
     Hide,
+    /// The daemon is going away for good: the drawer exits.
+    Quit,
 }
 
 /// The line a waybar `custom` module with `"return-type": "json"` reads.

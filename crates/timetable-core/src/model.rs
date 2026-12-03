@@ -154,6 +154,19 @@ pub struct Snapshot {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub joined: Vec<String>,
     pub config_error: Option<String>,
+    /// What in the calendar could not be understood.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    /// Events open in Google Calendar: the calendar is one.
+    #[serde(default)]
+    pub google: bool,
+    /// When the read going on now started.
+    #[serde(default)]
+    pub fetching_since: Option<f64>,
+    /// When the daemon's clock last ticked; it does at least every few
+    /// seconds.
+    #[serde(default)]
+    pub ticked_at: f64,
 }
 
 impl Snapshot {

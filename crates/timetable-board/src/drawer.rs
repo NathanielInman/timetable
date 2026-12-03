@@ -1111,6 +1111,7 @@ impl Drawer {
                 }
             }
             Msg::Event(BoardEvent::Hide) => self.hide(),
+            Msg::Event(BoardEvent::Quit) => std::process::exit(0),
             Msg::Restyle => {
                 crate::linux::apply_styles();
                 let (cfg, _) = Config::load();

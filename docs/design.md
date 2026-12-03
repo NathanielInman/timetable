@@ -62,11 +62,13 @@ flowchart LR
 | Socket | `$XDG_RUNTIME_DIR/timetable/timetable.sock` | `TIMETABLE_RUNTIME_DIR` |
 | Daemon lock | `$XDG_RUNTIME_DIR/timetable/daemon.lock` | `TIMETABLE_RUNTIME_DIR` |
 
-The runtime directory is mode 0700, the socket 0600, and the state and
-cache files are written 0600 through a temporary file. The daemon holds an
+The runtime directory is mode 0700, the socket 0600, the logs 0600, and the
+state and cache files are written 0600 through a temporary file. The daemon holds an
 `flock` on the lock file for its lifetime: two bars (one per monitor) start
 `timetable bar` at the same moment, and the loser exits instead of
-unlinking the winner's socket. The cache holds expanded events (titles,
+unlinking the winner's socket. A daemon whose socket file is gone or is
+another one (the runtime directory was cleaned) cannot be reached: it exits
+within 2 seconds and the bar starts a new one. The cache holds expanded events (titles,
 times, links) and when they were read, never the address; it is used at
 start when it is under a week old, so the bar has an agenda before the
 first read finishes.
@@ -221,13 +223,19 @@ punctuation.
 ## The bar
 
 `timetable bar` subscribes to the daemon and prints a waybar JSON line
-whenever it changes. If the daemon is not running it starts one (detached,
+whenever it changes. Each subscriber has a queue of 16 lines and a thread
+that writes them; one that stops reading is dropped, so none holds the bar
+up. If the daemon is not running it starts one (detached,
 in its own session), at most every 10 seconds, and meanwhile prints the
 clock alone with class `offline`, retrying every 2 seconds.
 
 The daemon's ticker wakes at the next minute boundary, or the next second
-while a focus block runs, and at least every 2 seconds to check the config.
-Each wake recomputes the line from memory and sends it only if it changed.
+while a focus block runs, and at least every 2 seconds to check the config
+and the socket file, without the lock. Each wake recomputes the line from
+memory and sends it only if it changed. A panic in the ticker ends the
+daemon and the bar starts a new one: a clock that stopped must not look
+like a calm day. State files are written by a thread of their own, so the
+lock the bar waits on is held for memory work only.
 
 The state is `agenda::status`, first match wins. "Event" means a timed
 event that is not your own time:
@@ -253,7 +261,8 @@ down calmly as `next`, and from its start it is `in`. The daemon keeps the
 joined keys (`uid@start`) in memory, pruned a day after the start, so a
 restart forgets them.
 
-The class is a list: the state, `pulse` with `now`, and `stale` when the
+The class is a list: the state, `pulse` with `now`, `config-error` when
+the config file cannot be read (the tooltip says why), and `stale` when the
 agenda is older than three refresh intervals (at least 15 minutes), which
 also puts the dim `icon_offline` before the clock. `alt` is the state. The
 tooltip lists what is left today, a running focus block, the zones
@@ -289,7 +298,10 @@ Timetable never changes the calendar; it gets you to where you can. A
 click on an event in the drawer (in the day, the rows under it, or the
 card's title) and `e` for the card's event ask the daemon to `open` it,
 and `timetable calendar` opens today. Only a Google calendar opens: one
-with any event whose UID is `<id>@google.com`.
+with any event in the feed whose UID is `<id>@google.com` (the snapshot's
+`google`); for any other the drawer's events are not clickable. An event
+the agenda does not hold (another month's) is found by its UID in the last
+read.
 
 Google's page for an event is
 `https://calendar.google.com/calendar/event?eid=<eid>`, with `eid` the
@@ -509,7 +521,13 @@ request. Shapes follow Roundhouse's, Switchyard's and Tannoy's.
 {"cmd":"refresh"}
 {"cmd":"focus","action":"start"}
 {"cmd":"range","from":1796018400,"to":1799647200}
+{"cmd":"quit"}
 ```
+
+A request line is at most 64 KB.
+
+`quit` stops the daemon and the drawer (`timetable restart`, after an
+upgrade): the drawer gets a `quit` event and exits.
 
 `toggle` and `show` take an optional `"view":"day"` or `"view":"month"`,
 passed on to the drawer in its `show` and `toggle` events.
@@ -519,25 +537,29 @@ days, and replies with `events` (shaped as in the snapshot, own time
 marked). The daemon keeps the parsed feed in memory for this, never on
 disk; it copies the feed's handle and the config under the lock and expands
 without it. Before the first read (started from the cache) it answers with
-what the agenda holds. The last answer is kept so `open` can find an event
-from it.
+what the agenda holds.
 
 Replies are `{"ok":true}` with optional `snapshot`, `version`, `message`
 (what a command did) or `error`. A `board` subscription receives
 `{"event":"snapshot","snapshot":{...}}` whenever the snapshot changes
-(ignoring its time), plus `show`, `toggle` and `hide` events. A `bar`
+(ignoring its times), plus `show`, `toggle`, `hide` and `quit` events. A `bar`
 subscription receives waybar lines, already formatted, only when they
 change. When a toggle arrives and no drawer is subscribed, the daemon
 starts `timetable-board` (next to `timetable`, else on `PATH`) and holds
-the show until it subscribes.
+the show until it subscribes. One that cannot start, or stops within 300 ms
+(a missing library), is an `error` in the reply.
 
 The snapshot (`timetable status --json`) is `version`, `now`, `source`
 (`none`, `url_command`, `url`, `file`), `events` (each `uid`, `title`,
 `start`, `end`, `all_day`, `location`, `link`, `kind`, `own`, `answer`
-(`maybe` or `unanswered`) and `recur` (an occurrence's original start);
-the last three left out when not set), `fetched_at`,
+(`maybe` or `unanswered`), `recur` (an occurrence's original start) and
+`recur_day` (that start was a date);
+the last four left out when not set), `fetched_at`,
 `attempted_at`, `error`, `cached`, `focus`, `joined` (the keys of events
-Join opened, left out when empty) and `config_error`. Times are
+Join opened, left out when empty), `config_error`, `warnings` (left out
+when empty), `google`, `fetching_since` (while a read is under way) and
+`ticked_at` (the ticker's last wake). `doctor` reads the last two to tell a
+daemon that is stuck from one with nothing to do. Times are
 Unix seconds. It never contains the address.
 
 ## Config keys

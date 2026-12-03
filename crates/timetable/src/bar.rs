@@ -1,7 +1,8 @@
 //! The waybar line: what is next, then the clock. The first class is the
-//! state (`free`, `next`, `soon`, `now`, `in`, `focus`, `offline`); `pulse`
-//! joins `now` for an animation, and `stale` means the calendar has not
-//! been read for a while and the agenda may be out of date.
+//! state (`free`, `next`, `soon`, `now`, `in`, `own`, `focus`, `offline`);
+//! `pulse` joins `now` for an animation, `stale` means the calendar has not
+//! been read for a while and the agenda may be out of date, and
+//! `config-error` that the config file cannot be read.
 
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
@@ -24,6 +25,19 @@ pub fn local(t: i64, zone: Tz) -> DateTime<Tz> {
 
 pub fn hhmm(t: i64, zone: Tz) -> String {
     local(t, zone).format("%H:%M").to_string()
+}
+
+/// The clock in `clock.format`. The config refuses formats chrono does not
+/// know; should one get here anyway, the clock shows in the default one.
+fn clock(now: i64, cfg: &Config) -> String {
+    use std::fmt::Write;
+    let t = local(now, cfg.local_zone());
+    let mut out = String::new();
+    if write!(out, "{}", t.format(&cfg.clock.format)).is_err() {
+        out = t.format(&Config::default().clock.format).to_string();
+    }
+    // One line: waybar reads a line at a time, and a break would widen it.
+    escape(&out.replace(char::is_control, " "))
 }
 
 /// Whether the agenda is older than a few refreshes.
@@ -105,7 +119,7 @@ pub fn line(s: &Snapshot, cfg: &Config, now: i64) -> BarLine {
         _ => String::new(),
     };
     let is_stale = stale(s, cfg, now);
-    let mut clock = escape(&local(now, zone).format(&cfg.clock.format).to_string());
+    let mut clock = clock(now, cfg);
     if !b.clock_color.trim().is_empty() {
         clock = format!(
             "<span color='{}'>{clock}</span>",
@@ -126,6 +140,9 @@ pub fn line(s: &Snapshot, cfg: &Config, now: i64) -> BarLine {
     }
     if is_stale {
         class.push("stale".into());
+    }
+    if s.config_error.is_some() {
+        class.push("config-error".into());
     }
     BarLine {
         text,
@@ -209,14 +226,19 @@ pub fn tooltip(s: &Snapshot, cfg: &Config, now: i64) -> String {
     out.push(String::new());
     out.push(zones_line(cfg, now));
     out.push(freshness(s, cfg, now));
+    if !s.warnings.is_empty() {
+        out.push("Not everything could be read; see `timetable doctor`".into());
+    }
+    if let Some(e) = &s.config_error {
+        out.push(format!("Config problem, {e}"));
+    }
     out.join("\n")
 }
 
 /// What the bar shows while the daemon cannot be reached: still the clock.
 pub fn offline(cfg: &Config, now: i64) -> BarLine {
-    let zone = cfg.local_zone();
     BarLine {
-        text: escape(&local(now, zone).format(&cfg.clock.format).to_string()),
+        text: clock(now, cfg),
         class: vec!["offline".into()],
         alt: "offline".into(),
         tooltip: "Timetable daemon is not running".into(),
@@ -357,6 +379,20 @@ mod tests {
         let l = line(&Snapshot::default(), &c, at("12:53"));
         assert_eq!(l.text, "Tue Nov 10  12:53");
         assert_eq!(l.class, vec!["free"]);
+    }
+
+    #[test]
+    fn a_bad_format_and_a_broken_config_still_show_the_clock() {
+        let mut c = cfg();
+        c.clock.format = "%H:%".into();
+        assert_eq!(offline(&c, at("12:53")).text, "Tue Nov 10  12:53");
+        let mut s = snap();
+        s.config_error = Some("keeping the last good one: line 3: x".into());
+        s.warnings = vec!["1 event without a start".into()];
+        let l = fresh(&s, &cfg(), at("12:53"));
+        assert_eq!(l.class, vec!["soon", "config-error"]);
+        assert!(l.tooltip.contains("keeping the last good one: line 3"));
+        assert!(l.tooltip.contains("timetable doctor"));
     }
 
     #[test]

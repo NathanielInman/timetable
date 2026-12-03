@@ -8,10 +8,17 @@
 //! thread with a timeout; the bar line is computed from memory under a
 //! short lock and nothing waits on the fetch. The address of the calendar
 //! stays in this process's memory.
+//!
+//! Files are written and subscribers are fed from threads of their own, so
+//! the lock the bar waits on is held for memory work only. A panic while
+//! reading the calendar is an error like any other; one in the ticker ends
+//! the process, and the bar starts a new daemon.
 
 use anyhow::Result;
 use std::collections::HashSet;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 use timetable_core::config::Config;
@@ -25,11 +32,18 @@ use timetable_core::{agenda, expand, ical, now, now_secs, paths};
 const CONFIG_EVERY: Duration = Duration::from_secs(2);
 /// After a failed fetch, try again sooner than the refresh interval.
 const RETRY: Duration = Duration::from_secs(60);
+/// The longest wait between reads whose address command fails.
+const RETRY_MAX: Duration = Duration::from_secs(30 * 60);
+/// Lines a subscriber may be behind before it is dropped.
+const QUEUE: usize = 16;
+/// The longest request line.
+const MAX_REQUEST: u64 = 64 * 1024;
+/// Reminders sent on one wake; any more share one notification.
+const MAX_DUE: usize = 5;
 
 struct State {
     cfg: Config,
     cfg_error: Option<String>,
-    cfg_mtime: Option<SystemTime>,
     events: Vec<Event>,
     fetched_at: Option<f64>,
     attempted_at: Option<f64>,
@@ -48,16 +62,25 @@ struct State {
     /// The last read, parsed: the month view expands other months from it.
     /// Memory only, like the address.
     feed: Option<Arc<ical::Feed>>,
-    /// The events of the last `range` request, so the drawer can open one
-    /// of them in Google Calendar.
-    extra: Vec<Event>,
+    /// The calendar holds events Google made, so they open there.
+    google: bool,
+    /// What in the last read could not be understood.
+    warnings: Vec<String>,
+    /// Reads in a row whose address command or address failed.
+    backoff: u32,
+    fetching_since: Option<f64>,
+    ticked_at: f64,
+    /// Where files are written, off the lock.
+    disk: mpsc::Sender<Save>,
     /// A fetch was asked for (start, `timetable refresh`, a config change).
     fetch_now: bool,
     snap: Snapshot,
     /// The snapshot last sent to the drawer, without its time.
     board_sig: String,
-    boards: Vec<Stream>,
-    bars: Vec<Stream>,
+    boards: Vec<Sub>,
+    bars: Vec<Sub>,
+    /// The last subscriber's number.
+    sub_id: u64,
     bar_line: String,
     pending: Option<BoardEvent>,
     board_started: Option<Instant>,
@@ -88,8 +111,43 @@ fn send_line(s: &mut Stream, line: &str) -> bool {
         .is_ok()
 }
 
-fn broadcast(subs: &mut Vec<Stream>, line: &str) -> usize {
-    subs.retain_mut(|s| send_line(s, line));
+/// A subscriber. Lines go through a short queue to a thread that writes
+/// them: one that stops reading falls behind and is dropped, and nobody
+/// waits on it.
+struct Sub {
+    id: u64,
+    tx: mpsc::SyncSender<Arc<str>>,
+    stream: Stream,
+}
+
+impl Sub {
+    fn new(id: u64, stream: Stream) -> std::io::Result<Sub> {
+        let mut out = stream.try_clone()?;
+        out.set_write_timeout(Some(Duration::from_secs(2)))?;
+        let (tx, rx) = mpsc::sync_channel::<Arc<str>>(QUEUE);
+        std::thread::spawn(move || {
+            while let Ok(line) = rx.recv() {
+                if !send_line(&mut out, &line) {
+                    let _ = out.shutdown(std::net::Shutdown::Both);
+                    return;
+                }
+            }
+        });
+        Ok(Sub { id, tx, stream })
+    }
+
+    fn send(&self, line: &Arc<str>) -> bool {
+        let ok = self.tx.try_send(line.clone()).is_ok();
+        if !ok {
+            let _ = self.stream.shutdown(std::net::Shutdown::Both);
+        }
+        ok
+    }
+}
+
+fn broadcast(subs: &mut Vec<Sub>, line: &str) -> usize {
+    let line: Arc<str> = line.into();
+    subs.retain(|s| s.send(&line));
     subs.len()
 }
 
@@ -120,6 +178,31 @@ fn save_cache(fetched_at: f64, events: &[Event]) {
     let body = serde_json::json!({ "fetched_at": fetched_at, "events": events });
     if let Err(e) = paths::write_private(&paths::agenda_cache(), body.to_string().as_bytes()) {
         eprintln!("timetable: cannot write the agenda cache: {e}");
+    }
+}
+
+/// A file to write. The writer thread takes them in order.
+enum Save {
+    Focus(Option<Focus>),
+    Reminded(Vec<String>),
+    /// Answers when everything before it is written.
+    Flush(mpsc::Sender<()>),
+}
+
+fn writer(rx: mpsc::Receiver<Save>) {
+    while let Ok(s) = rx.recv() {
+        match s {
+            Save::Focus(f) => save_focus(f.as_ref()),
+            Save::Reminded(v) => {
+                let _ = paths::write_private(
+                    &paths::reminded_file(),
+                    serde_json::to_string(&v).unwrap_or_default().as_bytes(),
+                );
+            }
+            Save::Flush(done) => {
+                let _ = done.send(());
+            }
+        }
     }
 }
 
@@ -157,14 +240,12 @@ fn key_start(k: &str) -> Option<i64> {
     rest.rsplit_once('@')?.1.parse().ok()
 }
 
-fn save_reminded(set: &mut HashSet<String>, now: i64) {
+/// Forgets reminders of events over a day old; the rest, to write.
+fn prune_reminded(set: &mut HashSet<String>, now: i64) -> Vec<String> {
     set.retain(|k| key_start(k).is_some_and(|s| s > now - 86400));
-    let mut v: Vec<&String> = set.iter().collect();
+    let mut v: Vec<String> = set.iter().cloned().collect();
     v.sort();
-    let _ = paths::write_private(
-        &paths::reminded_file(),
-        serde_json::to_string(&v).unwrap_or_default().as_bytes(),
-    );
+    v
 }
 
 // ---- the snapshot and what it feeds
@@ -183,7 +264,15 @@ fn snapshot(st: &State) -> Snapshot {
         focus: st.focus.filter(|f| f.running(n)),
         joined: st.joined.clone(),
         config_error: st.cfg_error.clone(),
+        warnings: st.warnings.clone(),
+        google: st.google || st.events.iter().any(is_google),
+        fetching_since: st.fetching_since,
+        ticked_at: st.ticked_at,
     }
+}
+
+fn is_google(e: &Event) -> bool {
+    timetable_core::links::google_id(&e.uid).is_some()
 }
 
 /// Recomputes the snapshot and pushes what changed: the bar line to bar
@@ -198,6 +287,8 @@ fn refresh(st: &mut State) {
     }
     let sig = serde_json::to_string(&Snapshot {
         now: 0.0,
+        ticked_at: 0.0,
+        fetching_since: None,
         ..snap.clone()
     })
     .unwrap_or_default();
@@ -213,10 +304,17 @@ fn refresh(st: &mut State) {
 
 // ---- reading the calendar
 
+/// Whether the calendar is still the one `cfg` read: the config may change
+/// while a read is under way.
+fn same_calendar(st: &State, cfg: &Config) -> bool {
+    st.cfg.calendar == cfg.calendar && st.cfg.clock.zone == cfg.clock.zone
+}
+
 /// One fetch, run on the fetcher thread without the lock.
 fn fetch_once(d: &Shared) {
     let (cfg, known) = {
-        let st = d.lock();
+        let mut st = d.lock();
+        st.fetching_since = Some(now());
         (st.cfg.clone(), st.location.clone())
     };
     let src = fetch::source(&cfg);
@@ -227,12 +325,17 @@ fn fetch_once(d: &Shared) {
     };
     if src == Source::None {
         let mut st = d.lock();
+        if !same_calendar(&st, &cfg) {
+            return;
+        }
         st.events.clear();
         st.feed = None;
-        st.extra.clear();
+        st.google = false;
+        st.warnings.clear();
         st.fetched_at = None;
         st.error = None;
         st.location = None;
+        st.backoff = 0;
         finish(&mut st);
         return;
     }
@@ -240,14 +343,23 @@ fn fetch_once(d: &Shared) {
         Some(l) => l,
         None => match fetch::locate(&cfg) {
             Ok(l) => {
+                let mut st = d.lock();
+                // The command of a calendar that was just replaced.
+                if !same_calendar(&st, &cfg) {
+                    return;
+                }
                 if src == Source::Command {
-                    d.lock().location = Some(l.clone());
+                    st.location = Some(l.clone());
                 }
                 l
             }
             Err(e) => {
                 let mut st = d.lock();
+                if !same_calendar(&st, &cfg) {
+                    return;
+                }
                 st.error = Some(format!("{e:#}"));
+                st.backoff = st.backoff.saturating_add(1);
                 finish(&mut st);
                 return;
             }
@@ -265,34 +377,47 @@ fn fetch_once(d: &Shared) {
                 expand::window(n, zone, cfg.calendar.past_days, cfg.calendar.future_days);
             let mut x = expand::expand(&feed, zone, from, to);
             agenda::mark_own(&mut x.events, &cfg.calendar.own_time);
+            let warnings = expand::warnings(&feed, &x);
             eprintln!(
                 "timetable: read {} events, {} in the window, in {:.1} s{}",
                 feed.events.len(),
                 x.events.len(),
                 started.elapsed().as_secs_f64(),
-                if x.bad_rules > 0 {
-                    format!(" ({} rules unreadable)", x.bad_rules)
-                } else {
+                if warnings.is_empty() {
                     String::new()
+                } else {
+                    format!(" ({})", warnings.join("; "))
                 }
             );
             let at = now();
+            if !same_calendar(&d.lock(), &cfg) {
+                return;
+            }
             save_cache(at, &x.events);
             let owner = feed.owner.clone();
+            let google = feed
+                .events
+                .iter()
+                .any(|e| timetable_core::links::google_id(&e.uid).is_some());
             let feed = Arc::new(feed);
             let mut st = d.lock();
+            if !same_calendar(&st, &cfg) {
+                return;
+            }
             st.events = x.events;
             st.calendar = owner;
+            st.google = google;
+            st.warnings = warnings;
             st.feed = Some(feed);
-            st.extra.clear();
             st.fetched_at = Some(at);
             st.error = None;
+            st.backoff = 0;
             st.cached = false;
             if let Some(f) = st.focus {
                 let c = agenda::clamp_focus(f, &st.events, n, &st.cfg);
                 if c != f {
                     st.focus = Some(c);
-                    save_focus(Some(&c));
+                    let _ = st.disk.send(Save::Focus(Some(c)));
                 }
             }
             finish(&mut st);
@@ -300,25 +425,46 @@ fn fetch_once(d: &Shared) {
         Err(e) => {
             eprintln!("timetable: fetch failed: {e}");
             let mut st = d.lock();
+            if !same_calendar(&st, &cfg) {
+                return;
+            }
             st.error = Some(e.message.clone());
             if e.auth {
                 // The address may have changed: ask the command again.
                 st.location = None;
+                st.backoff = st.backoff.saturating_add(1);
+            } else {
+                st.backoff = 0;
             }
             finish(&mut st);
         }
     }
 }
 
+/// How long to wait for the next read: the refresh interval, a minute after
+/// a failed one, and twice as long each time while the address itself is
+/// the trouble, since finding it again runs a command that may ask for a
+/// password.
+fn next_read(refresh: u64, failing: bool, backoff: u32) -> Duration {
+    let every = Duration::from_secs(refresh.max(1) * 60);
+    match (failing, backoff) {
+        (false, _) => every,
+        (true, 0 | 1) => RETRY.min(every),
+        (true, n) => (RETRY * 2u32.pow((n - 1).min(6))).min(RETRY_MAX),
+    }
+}
+
 fn fetcher(d: Shared) {
     loop {
-        fetch_once(&d);
+        let fine = catch_unwind(AssertUnwindSafe(|| fetch_once(&d))).is_ok();
         let mut st = d.lock();
-        let every = if st.error.is_some() {
-            RETRY.min(Duration::from_secs(st.cfg.calendar.refresh.max(1) * 60))
-        } else {
-            Duration::from_secs(st.cfg.calendar.refresh.max(1) * 60)
-        };
+        st.fetching_since = None;
+        if !fine {
+            st.error = Some("reading the calendar failed inside Timetable (see its log)".into());
+            st.attempted_at = Some(now());
+            refresh(&mut st);
+        }
+        let every = next_read(st.cfg.calendar.refresh, st.error.is_some(), st.backoff);
         let deadline = Instant::now() + every;
         while !st.fetch_now {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -343,7 +489,7 @@ fn housekeeping(d: &Shared, st: &mut State) {
     // A focus block that ended.
     if let Some(f) = st.focus.filter(|f| !f.running(n)) {
         st.focus = None;
-        save_focus(None);
+        let _ = st.disk.send(Save::Focus(None));
         // Do not announce one that ended long ago (the machine slept).
         if n - f.end < 120 {
             let next = agenda::upcoming(&st.events, n)
@@ -375,8 +521,11 @@ fn housekeeping(d: &Shared, st: &mut State) {
         &st.joined,
     );
     if !due.is_empty() {
-        for r in &due {
+        for (i, r) in due.iter().enumerate() {
             st.reminded.insert(r.key.clone());
+            if i >= MAX_DUE {
+                continue;
+            }
             let e = &r.event;
             let mut body = format!(
                 "{} to {}",
@@ -390,7 +539,16 @@ fn housekeeping(d: &Shared, st: &mut State) {
             let join = e.link.as_ref().map(|_| e.key());
             act_notify(&summary, &body, join, d);
         }
-        save_reminded(&mut st.reminded, n);
+        if due.len() > MAX_DUE {
+            act_notify(
+                &format!("{} more starting soon", due.len() - MAX_DUE),
+                "`timetable agenda` lists them",
+                None,
+                d,
+            );
+        }
+        let keep = prune_reminded(&mut st.reminded, n);
+        let _ = st.disk.send(Save::Reminded(keep));
     }
 }
 
@@ -406,10 +564,42 @@ fn act_notify(summary: &str, body: &str, join_key: Option<String>, d: &Shared) {
     crate::act::notify(summary, body, action);
 }
 
-fn ticker(d: Shared) {
-    let mut config_at = Instant::now();
-    loop {
-        let mut st = d.lock();
+/// The config file as last seen, watched by the ticker.
+struct Watch {
+    at: Instant,
+    mtime: Option<SystemTime>,
+    /// The file was not there on the last look. One replaced by removing
+    /// and writing it is gone for a moment.
+    missing: bool,
+    /// The socket this daemon bound.
+    socket: Option<(u64, u64)>,
+}
+
+impl Watch {
+    /// The config, when the file changed since the last look.
+    fn look(&mut self) -> Option<Result<Config, String>> {
+        if self.at.elapsed() < CONFIG_EVERY {
+            return None;
+        }
+        self.at = Instant::now();
+        let m = config_mtime();
+        if m == self.mtime {
+            self.missing = false;
+            return None;
+        }
+        if m.is_none() && !std::mem::replace(&mut self.missing, true) {
+            return None;
+        }
+        self.missing = false;
+        self.mtime = m;
+        Some(Config::read())
+    }
+}
+
+/// One wake of the ticker.
+fn tick(d: &Shared, watch: &mut Watch) {
+    {
+        let st = d.lock();
         let n = now();
         // The next minute (the clock), or the next second while a focus
         // block counts down.
@@ -417,39 +607,52 @@ fn ticker(d: Shared) {
         let step = if focus { 1.0 } else { 60.0 };
         let next = ((n / step).floor() + 1.0) * step + 0.02;
         let wait = Duration::from_secs_f64((next - n).clamp(0.01, 60.0)).min(CONFIG_EVERY);
-        st = d
-            .tick
-            .wait_timeout(st, wait)
-            .map(|(g, _)| g)
-            .unwrap_or_else(|e| e.into_inner().0);
-        if config_at.elapsed() >= CONFIG_EVERY {
-            config_at = Instant::now();
-            let m = config_mtime();
-            if m != st.cfg_mtime {
-                st.cfg_mtime = m;
-                let (cfg, err) = Config::load();
-                if let Some(e) = &err {
-                    eprintln!("timetable: {e}");
-                }
-                let source_changed =
-                    cfg.calendar != st.cfg.calendar || cfg.clock.zone != st.cfg.clock.zone;
-                st.cfg = cfg;
-                st.cfg_error = err;
-                if source_changed {
-                    st.location = None;
-                    st.fetch_now = true;
-                    d.fetch.notify_all();
-                }
+        drop(d.tick.wait_timeout(st, wait));
+    }
+    // Files are looked at without the lock.
+    let change = watch.look();
+    if watch.socket.is_some() && timetable_core::transport::socket_identity() != watch.socket {
+        eprintln!("timetable: the socket is gone; stopping so the bar starts a new daemon");
+        std::process::exit(1);
+    }
+    let mut st = d.lock();
+    match change {
+        Some(Ok(cfg)) => {
+            let source_changed =
+                cfg.calendar != st.cfg.calendar || cfg.clock.zone != st.cfg.clock.zone;
+            st.cfg = cfg;
+            st.cfg_error = None;
+            if source_changed {
+                st.location = None;
+                st.backoff = 0;
+                st.fetch_now = true;
+                d.fetch.notify_all();
             }
         }
-        housekeeping(&d, &mut st);
-        refresh(&mut st);
+        Some(Err(e)) => {
+            eprintln!("timetable: {e}");
+            st.cfg_error = Some(format!("keeping the last good one: {e}"));
+        }
+        None => {}
+    }
+    st.ticked_at = now();
+    housekeeping(d, &mut st);
+    refresh(&mut st);
+}
+
+fn ticker(d: Shared, mut watch: Watch) {
+    loop {
+        if catch_unwind(AssertUnwindSafe(|| tick(&d, &mut watch))).is_err() {
+            // A clock that stopped must not look like a calm day.
+            eprintln!("timetable: the clock failed; stopping so the bar starts a new daemon");
+            std::process::exit(1);
+        }
     }
 }
 
 // ---- requests
 
-fn spawn_board() {
+fn spawn_board() -> Result<std::process::Child, String> {
     let exe = crate::cli::exe().ok();
     let local = exe
         .as_ref()
@@ -459,36 +662,22 @@ fn spawn_board() {
     let bin = local
         .map(|p| p.into_os_string())
         .unwrap_or_else(|| "timetable-board".into());
-    let log = paths::board_log();
-    if let Some(dir) = log.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
     let mut cmd = std::process::Command::new(&bin);
     cmd.stdin(std::process::Stdio::null());
-    if let Ok(f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log)
-    {
+    if let Ok(f) = paths::open_log(&paths::board_log()) {
         if let Ok(f2) = f.try_clone() {
             cmd.stdout(f).stderr(f2);
         }
     }
-    match cmd.spawn() {
-        Ok(mut child) => {
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
-        }
-        Err(e) => eprintln!("timetable: cannot start {}: {e}", bin.to_string_lossy()),
-    }
+    cmd.spawn()
+        .map_err(|e| format!("cannot start {}: {e}", bin.to_string_lossy()))
 }
 
-/// Delivers a show or toggle to the drawer, starting it when none is
-/// connected.
-fn to_board(st: &mut State, ev: BoardEvent) {
+/// Delivers a show or toggle to the drawer. `true` when none is connected
+/// and one has to be started.
+fn to_board(st: &mut State, ev: BoardEvent) -> bool {
     if broadcast(&mut st.boards, &event_line(&ev)) > 0 {
-        return;
+        return false;
     }
     let show = match ev {
         BoardEvent::Toggle { anchor, view } | BoardEvent::Show { anchor, view } => {
@@ -497,38 +686,93 @@ fn to_board(st: &mut State, ev: BoardEvent) {
         other => other,
     };
     if matches!(show, BoardEvent::Hide) {
-        return;
+        return false;
     }
     st.pending = Some(show);
-    if st
+    let start = st
         .board_started
-        .is_none_or(|t| t.elapsed() > Duration::from_secs(5))
-    {
+        .is_none_or(|t| t.elapsed() > Duration::from_secs(5));
+    if start {
         st.board_started = Some(Instant::now());
-        spawn_board();
     }
+    start
+}
+
+/// Shows or toggles the drawer, starting it when needed. A drawer that
+/// cannot start (no binary, a missing library) is the caller's to know.
+fn open_board(d: &Shared, ev: BoardEvent) -> Reply {
+    if !to_board(&mut d.lock(), ev) {
+        return Reply::ok();
+    }
+    let failed = |e: String| {
+        eprintln!("timetable: {e}");
+        let mut st = d.lock();
+        st.pending = None;
+        st.board_started = None;
+        Reply::err(e)
+    };
+    let mut child = match spawn_board() {
+        Ok(c) => c,
+        Err(e) => return failed(e),
+    };
+    for _ in 0..10 {
+        std::thread::sleep(Duration::from_millis(30));
+        if let Ok(Some(status)) = child.try_wait() {
+            return failed(format!(
+                "the drawer stopped as it started ({status}); see {}",
+                paths::tilde(&paths::board_log())
+            ));
+        }
+    }
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Reply::ok()
+}
+
+/// The event with this key (`uid@start`): from the agenda, else from the
+/// last read, which reaches every month.
+fn find_event(d: &Shared, key: &str) -> Option<Event> {
+    let (feed, zone) = {
+        let st = d.lock();
+        if let Some(e) = st.events.iter().find(|e| e.key() == key) {
+            return Some(e.clone());
+        }
+        (st.feed.clone()?, st.cfg.local_zone())
+    };
+    let (uid, start) = key.rsplit_once('@')?;
+    let start: i64 = start.parse().ok()?;
+    let series = ical::Feed {
+        events: feed
+            .events
+            .iter()
+            .filter(|e| e.uid == uid)
+            .cloned()
+            .collect(),
+        ..Default::default()
+    };
+    expand::expand(&series, zone, start, start.checked_add(1)?)
+        .events
+        .into_iter()
+        .find(|e| e.key() == key)
 }
 
 /// Joins the event with `key`, or the current or next meeting.
 fn do_join(d: &Shared, key: Option<&str>, dry_run: bool) -> Result<String, String> {
-    let (cfg, target) = {
-        let st = d.lock();
-        let n = now_secs();
-        let zone = st.cfg.local_zone();
-        let target = match key {
-            Some(k) => st.events.iter().find(|e| e.key() == k).cloned(),
-            None => agenda::join_target(&st.events, n, &st.joined, &st.cfg, zone)
-                .ok()
-                .cloned(),
-        };
-        (st.cfg.clone(), target)
+    let target = match key {
+        Some(k) => find_event(d, k).ok_or("that event is no longer in the agenda"),
+        None => {
+            let st = d.lock();
+            let zone = st.cfg.local_zone();
+            let t = agenda::join_target(&st.events, now_secs(), &st.joined, &st.cfg, zone);
+            Ok(t?.clone())
+        }
     };
-    let Some(e) = target else {
-        return Err(match key {
-            Some(_) => "that event is no longer in the agenda".into(),
-            None => "no meeting with a link is on now or later today".into(),
-        });
-    };
+    let e = target?;
+    if e.link.is_none() {
+        return Err(format!("{} has no meeting link", e.title_or_default()));
+    }
+    let cfg = d.lock().cfg.clone();
     if dry_run {
         return Ok(format!(
             "Would join {} ({}) at {}",
@@ -548,29 +792,21 @@ fn do_join(d: &Shared, key: Option<&str>, dry_run: bool) -> Result<String, Strin
 /// Opens the event with `key` (or today) in Google Calendar, closing the
 /// drawer first as Join does.
 fn do_open(d: &Shared, key: Option<&str>, dry_run: bool) -> Result<String, String> {
+    let event = match key {
+        Some(k) => Some(find_event(d, k).ok_or("that event is no longer in the agenda")?),
+        None => None,
+    };
     let (cfg, link, what) = {
         let st = d.lock();
         let zone = st.cfg.local_zone();
-        if !st
-            .events
-            .iter()
-            .any(|e| timetable_core::links::google_id(&e.uid).is_some())
-        {
+        if !st.google && !st.events.iter().any(is_google) {
             return Err("only a Google calendar opens in the browser".into());
         }
-        let (link, what) = match key {
-            Some(k) => {
-                let e = st
-                    .events
-                    .iter()
-                    .chain(&st.extra)
-                    .find(|e| e.key() == k)
-                    .ok_or("that event is no longer in the agenda")?;
-                (
-                    timetable_core::links::google_page(e, st.calendar.as_deref(), zone),
-                    e.title_or_default().to_string(),
-                )
-            }
+        let (link, what) = match &event {
+            Some(e) => (
+                timetable_core::links::google_page(e, st.calendar.as_deref(), zone),
+                e.title_or_default().to_string(),
+            ),
             None => (
                 timetable_core::links::google_day(now_secs(), zone),
                 "today".to_string(),
@@ -633,7 +869,7 @@ fn focus(d: &Shared, action: FocusAction) -> Reply {
                     end: p.end,
                 };
                 st.focus = Some(f);
-                save_focus(Some(&f));
+                let _ = st.disk.send(Save::Focus(Some(f)));
                 Reply {
                     message: Some(format!(
                         "Focus until {} ({} min{})",
@@ -651,7 +887,7 @@ fn focus(d: &Shared, action: FocusAction) -> Reply {
         }
     } else {
         let was = st.focus.take();
-        save_focus(None);
+        let _ = st.disk.send(Save::Focus(None));
         Reply {
             message: Some(match was.filter(|f| f.running(n)) {
                 Some(f) => format!("Focus stopped after {} min", (n - f.start) / 60),
@@ -698,10 +934,62 @@ fn range(d: &Shared, from: i64, to: i64) -> Reply {
         }
         None => held,
     };
-    d.lock().extra = events.clone();
     Reply {
         events: Some(events),
         ..Reply::ok()
+    }
+}
+
+/// The next request line, or `None` when the client is gone or sends more
+/// than any request holds.
+fn read_request(reader: &mut BufReader<Stream>) -> Option<String> {
+    let mut line = vec![];
+    let n = reader
+        .by_ref()
+        .take(MAX_REQUEST)
+        .read_until(b'\n', &mut line)
+        .ok()?;
+    if n == 0 || (n as u64 == MAX_REQUEST && !line.ends_with(b"\n")) {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&line).into_owned())
+}
+
+/// Adds a subscriber and, when its client goes away, removes it.
+fn subscribe(d: &Shared, kind: SubKind, stream: Stream, mut reader: BufReader<Stream>) {
+    let id = {
+        let mut st = d.lock();
+        st.sub_id += 1;
+        let Ok(sub) = Sub::new(st.sub_id, stream) else {
+            return;
+        };
+        match kind {
+            SubKind::Board => {
+                let ev = event_line(&BoardEvent::Snapshot {
+                    snapshot: Box::new(snapshot(&st)),
+                });
+                sub.send(&ev.into());
+                if let Some(p) = st.pending.take() {
+                    sub.send(&event_line(&p).into());
+                }
+                st.boards.push(sub);
+            }
+            SubKind::Bar => {
+                if !st.bar_line.is_empty() {
+                    sub.send(&st.bar_line.as_str().into());
+                }
+                st.bars.push(sub);
+            }
+        }
+        st.sub_id
+    };
+    let mut rest = [0u8; 256];
+    while matches!(reader.read(&mut rest), Ok(n) if n > 0) {}
+    let mut st = d.lock();
+    st.bars.retain(|s| s.id != id);
+    st.boards.retain(|s| s.id != id);
+    if st.boards.is_empty() {
+        st.visible = false;
     }
 }
 
@@ -710,9 +998,8 @@ fn handle(d: Shared, stream: Stream) {
         return;
     };
     let mut writer = stream;
-    let reader = BufReader::new(read_half);
-    for line in reader.lines() {
-        let Ok(line) = line else { return };
+    let mut reader = BufReader::new(read_half);
+    while let Some(line) = read_request(&mut reader) {
         if line.trim().is_empty() {
             continue;
         }
@@ -737,40 +1024,11 @@ fn handle(d: Shared, stream: Stream) {
                 ..Reply::ok()
             },
             Request::Subscribe { kind } => {
-                let _ = writer.set_write_timeout(Some(Duration::from_secs(2)));
-                let mut st = d.lock();
-                match kind {
-                    SubKind::Board => {
-                        let mut ok = send_line(
-                            &mut writer,
-                            &event_line(&BoardEvent::Snapshot {
-                                snapshot: Box::new(snapshot(&st)),
-                            }),
-                        );
-                        if let Some(p) = st.pending.take() {
-                            ok &= send_line(&mut writer, &event_line(&p));
-                        }
-                        if ok {
-                            st.boards.push(writer);
-                        }
-                    }
-                    SubKind::Bar => {
-                        let line = st.bar_line.clone();
-                        if line.is_empty() || send_line(&mut writer, &line) {
-                            st.bars.push(writer);
-                        }
-                    }
-                }
+                subscribe(&d, kind, writer, reader);
                 return;
             }
-            Request::Toggle { anchor, view } => {
-                to_board(&mut d.lock(), BoardEvent::Toggle { anchor, view });
-                Reply::ok()
-            }
-            Request::Show { anchor, view } => {
-                to_board(&mut d.lock(), BoardEvent::Show { anchor, view });
-                Reply::ok()
-            }
+            Request::Toggle { anchor, view } => open_board(&d, BoardEvent::Toggle { anchor, view }),
+            Request::Show { anchor, view } => open_board(&d, BoardEvent::Show { anchor, view }),
             Request::Range { from, to } => range(&d, from, to),
             Request::Hide => {
                 let mut st = d.lock();
@@ -801,10 +1059,15 @@ fn handle(d: Shared, stream: Stream) {
                 st.fetch_now = true;
                 // A refresh also asks the command for the address again.
                 st.location = None;
+                st.backoff = 0;
                 d.fetch.notify_all();
                 Reply::ok()
             }
             Request::Focus { action } => focus(&d, action),
+            Request::Quit => {
+                quit(&d, &mut writer);
+                return;
+            }
         };
         if !send_line(
             &mut writer,
@@ -815,12 +1078,40 @@ fn handle(d: Shared, stream: Stream) {
     }
 }
 
-pub fn run() -> Result<i32> {
-    let listener = Listener::bind()?;
-    let (cfg, cfg_error) = Config::load();
-    if let Some(e) = &cfg_error {
-        eprintln!("timetable: {e}");
+/// Stops: the drawer is told, files are finished, the client is answered.
+fn quit(d: &Shared, client: &mut Stream) {
+    let (tx, done) = mpsc::channel();
+    {
+        let mut st = d.lock();
+        broadcast(&mut st.boards, &event_line(&BoardEvent::Quit));
+        let _ = st.disk.send(Save::Flush(tx));
     }
+    let _ = done.recv_timeout(Duration::from_secs(2));
+    // Time for the drawer's line to go out.
+    std::thread::sleep(Duration::from_millis(100));
+    send_line(
+        client,
+        &serde_json::to_string(&Reply::ok()).unwrap_or_default(),
+    );
+    std::process::exit(0);
+}
+
+pub fn run() -> Result<i32> {
+    // Where a panic was, never what it says: it may quote an event.
+    std::panic::set_hook(Box::new(|info| {
+        eprintln!(
+            "timetable: internal error at {}",
+            info.location().map(|l| l.to_string()).unwrap_or_default()
+        );
+    }));
+    let listener = Listener::bind()?;
+    let socket = timetable_core::transport::socket_identity();
+    let mtime = config_mtime();
+    let (cfg, cfg_error) = Config::load();
+    let cfg_error = cfg_error.map(|e| {
+        eprintln!("timetable: {e}");
+        format!("using the defaults: {e}")
+    });
     let n = now_secs();
     let cache = load_cache().filter(|c| n - (c.fetched_at as i64) < 7 * 86400);
     let focus = load_focus().filter(|f| f.running(n));
@@ -828,10 +1119,11 @@ pub fn run() -> Result<i32> {
         save_focus(None);
     }
     let has_source = fetch::source(&cfg) != Source::None;
+    let (disk, saves) = mpsc::channel();
+    std::thread::spawn(move || writer(saves));
     let mut st = State {
         cfg,
         cfg_error,
-        cfg_mtime: config_mtime(),
         events: vec![],
         fetched_at: None,
         attempted_at: None,
@@ -843,12 +1135,18 @@ pub fn run() -> Result<i32> {
         joined: vec![],
         calendar: None,
         feed: None,
-        extra: vec![],
+        google: false,
+        warnings: vec![],
+        backoff: 0,
+        fetching_since: None,
+        ticked_at: now(),
+        disk,
         fetch_now: false,
         snap: Snapshot::default(),
         board_sig: String::new(),
         boards: vec![],
         bars: vec![],
+        sub_id: 0,
         bar_line: String::new(),
         pending: None,
         board_started: None,
@@ -871,7 +1169,13 @@ pub fn run() -> Result<i32> {
     }
     {
         let d = d.clone();
-        std::thread::spawn(move || ticker(d));
+        let watch = Watch {
+            at: Instant::now(),
+            mtime,
+            missing: false,
+            socket,
+        };
+        std::thread::spawn(move || ticker(d, watch));
     }
     eprintln!("timetable: listening on {}", paths::socket_path().display());
     loop {
@@ -900,6 +1204,29 @@ mod tests {
     fn reminder_keys() {
         assert_eq!(key_start("abc@google.com@1794333600#5"), Some(1794333600));
         assert_eq!(key_start("bad"), None);
+    }
+
+    #[test]
+    fn reads_back_off_while_the_address_fails() {
+        let mins = |failing, n| next_read(5, failing, n).as_secs() / 60;
+        assert_eq!(mins(false, 0), 5);
+        assert_eq!(mins(true, 0), 1);
+        let waits: Vec<u64> = (1..9).map(|n| mins(true, n)).collect();
+        assert_eq!(waits, vec![1, 2, 4, 8, 16, 30, 30, 30]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_subscriber_that_never_reads_is_dropped_and_waited_for_by_no_one() {
+        let (ours, _theirs) = Stream::pair().unwrap();
+        let mut subs = vec![Sub::new(1, ours).unwrap()];
+        let line = "x".repeat(1 << 20);
+        let t = Instant::now();
+        for _ in 0..QUEUE + 3 {
+            broadcast(&mut subs, &line);
+        }
+        assert!(subs.is_empty());
+        assert!(t.elapsed() < Duration::from_secs(1));
     }
 
     #[test]

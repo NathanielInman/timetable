@@ -228,8 +228,8 @@ clock. It only ticks every second while a focus block counts down.
 The module's first class is the state: `free`, `next`, `soon`, `now`,
 `in`, `own` (your own time), `focus` or `offline` (a calendar is set but
 has never been read).
-`now` also gets `pulse`, and an agenda that hasn't refreshed in a while gets
-`stale`:
+`now` also gets `pulse`, an agenda that hasn't refreshed in a while gets
+`stale`, and a config with a mistake in it gets `config-error`:
 
 ```css
 #custom-timetable { color: #b48ead; }
