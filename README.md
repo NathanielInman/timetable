@@ -189,10 +189,11 @@ url_command = "cat ~/.config/timetable/ical-url"
 ```
 
 The daemon runs `url_command` once when it starts, again when the address
-stops working (HTTP 401, 403, 404 or 410) and on `timetable refresh`, and
-never in between. It reads the feed every 5 minutes on its own thread with a
-60 second timeout and keeps the last good agenda when a read fails; the
-drawer and the tooltip say how old it is. A busy work calendar's feed is
+stops working (HTTP 401, 403, 404 or 410) or the command itself failed,
+waiting longer each time, and on `timetable refresh`, and never in between. It reads the feed every 5 minutes on its own thread with a
+60 second timeout and keeps the last good agenda when a read fails (a
+sign-in page or half a download is a failed read); the drawer and the
+tooltip say how old it is. A busy work calendar's feed is
 over 10 MB with years of history; Timetable reads it in about 30 ms and only
 expands the window from yesterday to two weeks out.
 

@@ -41,3 +41,28 @@ pub fn detach(c: &mut Command) {
         c.creation_flags(0x0000_0200 | 0x0800_0000);
     }
 }
+
+/// Puts a child in a process group of its own, so [`kill_group`] reaches
+/// what it starts.
+pub fn own_group(c: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        c.process_group(0);
+    }
+    #[cfg(windows)]
+    let _ = c;
+}
+
+/// Kills a child started with [`own_group`], and on Unix everything in its
+/// group (a pipeline's other half).
+pub fn kill_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    if let Ok(pid) = i32::try_from(child.id()) {
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}

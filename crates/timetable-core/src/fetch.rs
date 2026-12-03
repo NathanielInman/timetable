@@ -7,8 +7,10 @@
 
 use crate::config::Config;
 use crate::model::Source;
+use crate::text::hide_addresses;
 use anyhow::{anyhow, Result};
 use std::io::Read;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// The largest feed read. Google's carries years of history; 11 MB is a
@@ -59,52 +61,99 @@ pub fn normalize(url: &str) -> Result<String> {
     }
 }
 
-/// Runs `url_command` with `sh -c` (`cmd /C` on Windows) and reads the address from the first
-/// non-empty line it prints. At most 20 seconds.
+/// The longest `url_command` may take.
+const COMMAND_TIME: Duration = Duration::from_secs(20);
+
+/// The most of a command's output that is kept. An address is one line.
+const COMMAND_OUTPUT: usize = 64 * 1024;
+
+/// Collects a pipe on a thread of its own, so a command that fills it never
+/// waits on us. Whatever came before the pipe closed is in the buffer; the
+/// rest is read and dropped. A background child may hold the pipe open long
+/// after the command is done, and the thread stays until it lets go.
+fn drain(pipe: Option<impl Read + Send + 'static>) -> (Arc<Mutex<Vec<u8>>>, Arc<()>) {
+    let buf = Arc::new(Mutex::new(vec![]));
+    let alive = Arc::new(());
+    if let Some(mut p) = pipe {
+        let (buf, alive) = (buf.clone(), alive.clone());
+        std::thread::spawn(move || {
+            let _alive = alive;
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = p.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                let mut b = buf.lock().unwrap_or_else(|e| e.into_inner());
+                let room = COMMAND_OUTPUT.saturating_sub(b.len());
+                b.extend(&chunk[..n.min(room)]);
+            }
+        });
+    }
+    (buf, alive)
+}
+
+/// Runs `url_command` with `sh -c` (`cmd /C` on Windows) and reads the
+/// address from the first non-empty line it prints. At most 20 seconds,
+/// whatever it starts and however much it prints.
 pub fn run_url_command(cmd: &str) -> Result<String> {
-    let mut child = crate::sys::shell(cmd)
+    run_command(cmd, COMMAND_TIME)
+}
+
+fn run_command(cmd: &str, limit: Duration) -> Result<String> {
+    let mut c = crate::sys::shell(cmd);
+    crate::sys::own_group(&mut c);
+    let mut child = c
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| anyhow!("cannot run calendar.url_command: {e}"))?;
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let (out, out_open) = drain(child.stdout.take());
+    let (err, err_open) = drain(child.stderr.take());
+    let deadline = Instant::now() + limit;
     let status = loop {
         if let Some(s) = child.try_wait()? {
             break s;
         }
         if Instant::now() > deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(anyhow!("calendar.url_command took longer than 20 seconds"));
+            crate::sys::kill_group(&mut child);
+            return Err(anyhow!(
+                "calendar.url_command took longer than {} seconds",
+                limit.as_secs()
+            ));
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(20));
     };
-    let mut out = String::new();
-    if let Some(mut o) = child.stdout.take() {
-        o.read_to_string(&mut out)?;
+    // What it printed may still be in the pipes.
+    let settled = deadline.min(Instant::now() + Duration::from_millis(500));
+    while Instant::now() < settled
+        && (Arc::strong_count(&out_open) > 1 || Arc::strong_count(&err_open) > 1)
+    {
+        std::thread::sleep(Duration::from_millis(5));
     }
+    let text = |b: &Mutex<Vec<u8>>| {
+        String::from_utf8_lossy(&b.lock().unwrap_or_else(|e| e.into_inner())).into_owned()
+    };
     if !status.success() {
-        let mut err = String::new();
-        if let Some(mut e) = child.stderr.take() {
-            let _ = e.read_to_string(&mut err);
-        }
-        let first = err
+        let err = redact(&hide_addresses(&text(&err)), "");
+        let first: String = err
             .lines()
-            .find(|l| !l.trim().is_empty())
+            .map(str::trim)
+            .find(|l| !l.is_empty())
             .unwrap_or("")
-            .trim();
-        let first: String = first.chars().take(160).collect();
+            .chars()
+            .take(160)
+            .collect();
         return Err(anyhow!(
-            "calendar.url_command failed ({}){}",
-            status,
+            "calendar.url_command failed ({status}){}",
             if first.is_empty() {
                 String::new()
             } else {
-                format!(": {}", redact(&first, &out))
+                format!(": {first}")
             }
         ));
     }
+    let out = text(&out);
     let line = out
         .lines()
         .map(str::trim)
@@ -124,7 +173,8 @@ pub fn locate(cfg: &Config) -> Result<Location> {
     }
 }
 
-fn decode(s: &str) -> String {
+/// Percent-decodes.
+pub(crate) fn decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -225,25 +275,47 @@ pub fn download(url: &str, timeout: Duration) -> std::result::Result<String, Fet
         }
         Err(e) => return Err(fail(redact(&e.to_string(), url), false)),
     };
-    resp.body_mut()
-        .with_config()
-        .limit(MAX_BYTES)
-        .read_to_string()
-        .map_err(|e| match e {
-            ureq::Error::Timeout(_) => {
-                fail(format!("no answer within {} s", timeout.as_secs()), false)
-            }
-            e => fail(redact(&e.to_string(), url), false),
-        })
+    let body = resp.body_mut().with_config().limit(MAX_BYTES).reader();
+    let bytes = capped(body).map_err(|e| {
+        let timed_out = e.kind() == std::io::ErrorKind::TimedOut
+            || matches!(
+                e.get_ref().and_then(|i| i.downcast_ref::<ureq::Error>()),
+                Some(ureq::Error::Timeout(_))
+            );
+        if timed_out {
+            fail(format!("no answer within {} s", timeout.as_secs()), false)
+        } else {
+            fail(redact(&e.to_string(), url), false)
+        }
+    })?;
+    crate::ical::decode(&bytes).map_err(|e| fail(e, false))
 }
 
-/// Reads a feed from wherever it is.
+/// Reads at most [`MAX_BYTES`], counted after decompression: a small gzip
+/// can unpack to a lot.
+fn capped(r: impl Read) -> std::io::Result<Vec<u8>> {
+    let mut out = vec![];
+    r.take(MAX_BYTES + 1).read_to_end(&mut out)?;
+    if out.len() as u64 > MAX_BYTES {
+        return Err(std::io::Error::other(format!(
+            "the calendar is over {} MB",
+            MAX_BYTES / (1024 * 1024)
+        )));
+    }
+    Ok(out)
+}
+
+/// Reads a feed from wherever it is: the whole calendar, or why not.
 pub fn read(loc: &Location, timeout: Duration) -> std::result::Result<String, FetchError> {
     match loc {
-        Location::File(p) => std::fs::read_to_string(p).map_err(|e| FetchError {
-            message: format!("{}: {e}", p.display()),
-            auth: false,
-        }),
+        Location::File(p) => std::fs::File::open(p)
+            .and_then(capped)
+            .map_err(|e| e.to_string())
+            .and_then(|b| crate::ical::decode(&b))
+            .map_err(|e| FetchError {
+                message: hide_addresses(&format!("{}: {e}", p.display())),
+                auth: false,
+            }),
         Location::Url(u) => download(u, timeout),
     }
 }
@@ -326,6 +398,65 @@ mod tests {
         );
         assert!(run_url_command("exit 3").is_err());
         assert!(run_url_command("true").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_is_bounded_whatever_it_does() {
+        // A background child holding the pipe open, and a lot of stderr.
+        let t = Instant::now();
+        assert_eq!(
+            run_url_command("sleep 30 & echo https://example.com/a.ics").unwrap(),
+            "https://example.com/a.ics"
+        );
+        assert_eq!(
+            run_url_command(
+                "head -c 300000 /dev/zero | tr '\\0' x >&2; echo https://example.com/b.ics"
+            )
+            .unwrap(),
+            "https://example.com/b.ics"
+        );
+        // The other half of a pipeline dies with it.
+        let e = run_command("sleep 31.7 | cat", Duration::from_secs(1)).unwrap_err();
+        assert!(e.to_string().contains("longer than 1 seconds"), "{e}");
+        assert!(t.elapsed() < Duration::from_secs(15));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failing_command_never_shows_the_address() {
+        for cmd in [
+            "echo https://o.example/owa/S3CR3T/cal.ics >&2; exit 1",
+            "echo one; echo https://o.example/S3CR3T; echo https://o.example/S3CR3T >&2; exit 1",
+            "echo webcal://o.example/S3CR3T; echo at https://o.example/S3CR3T >&2; exit 1",
+            "printf '%0150d https://o.example/S3CR3T' 0 >&2; exit 1",
+            "echo private-S3CR3T >&2; exit 1",
+        ] {
+            let e = run_url_command(cmd).unwrap_err().to_string();
+            assert!(!e.contains("S3CR3T"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_file_must_be_a_whole_calendar() {
+        let p = std::env::temp_dir().join(format!("timetable-read-{}.ics", std::process::id()));
+        let read = |body: &str| {
+            std::fs::write(&p, body).unwrap();
+            read(&Location::File(p.clone()), Duration::from_secs(5))
+        };
+        assert!(read("BEGIN:VCALENDAR\nEND:VCALENDAR\n").is_ok());
+        assert!(read("BEGIN:VCALENDAR\nBEGIN:VEVENT\n")
+            .unwrap_err()
+            .message
+            .contains("cut short"));
+        assert!(read("<html>").is_err());
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn the_size_is_capped_after_decoding() {
+        assert!(capped(std::io::repeat(b'x')).is_err());
+        assert_eq!(capped(&b"abc"[..]).unwrap(), b"abc");
     }
 
     #[cfg(windows)]

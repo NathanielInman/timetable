@@ -85,16 +85,28 @@ agenda is empty.
 
 `url_command` runs with `sh -c` (a leading `~/` expanded), at most 20
 seconds; the first non-empty line of its output is the address, and
-`webcal://` becomes `https://`. On failure the error is its exit status and
-the first line of its stderr. The daemon keeps the address in memory and
-runs the command again only when a read answers HTTP 401, 403, 404 or 410,
-on `timetable refresh`, or when `[calendar]` changes.
+`webcal://` becomes `https://`. It runs in its own process group, killed
+whole when the time is up; a child it leaves in the background may keep its
+output open without holding the read up, and what it prints past 64 KB is
+dropped. On failure the error is its exit status and the first line of its
+stderr with every address in it hidden. The daemon keeps the address in
+memory and runs the command again only when the command itself failed, when
+a read answers HTTP 401, 403, 404 or 410, on `timetable refresh`, or when
+`[calendar]` changes. While those failures repeat, the wait doubles from a
+minute to half an hour, since the command may ask for a password.
 
 The fetcher thread reads the feed with ureq and rustls (gzip accepted),
-`calendar.timeout` seconds, at most 96 MB, every `calendar.refresh`
-minutes, or every minute while reads are failing. A failed read keeps the
-previous agenda and records the error; errors never contain the address
-(`fetch::redact` replaces it and any `private-<key>` path segment). After
+`calendar.timeout` seconds, at most 96 MB once unpacked, every
+`calendar.refresh` minutes, or every minute while reads are failing. An
+answer counts only when it is a whole calendar (`ical::decode`): it opens
+with `BEGIN:VCALENDAR` and every one is closed. A sign-in page, an empty
+body, a download cut short or a file caught half written is a failed read.
+A failed read keeps the previous agenda and records the error; errors never
+contain the address (`fetch::redact` replaces it and any `private-<key>`
+path segment, `text::hide_addresses` anything with `://` in it). A read
+that finishes after `[calendar]` or the zone changed is dropped. A panic
+while reading is a failed read too; what it says is never logged, since it
+may quote an event. After
 a successful read the agenda is replaced, cached, and a running focus block
 is shortened if a new event now cuts into it.
 
