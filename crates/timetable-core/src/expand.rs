@@ -4,22 +4,64 @@
 //! declines. Only occurrences that overlap a window are produced, so years
 //! of history cost one walk through each rule and nothing more.
 
-use crate::ical::{Feed, RawEvent, When};
-use crate::model::Event;
-use chrono::{DateTime, Days, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
+use crate::ical::{Feed, PeriodEnd, RawEvent, When};
+use crate::model::{Answer, Event};
+use chrono::{DateTime, Days, Duration, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
 use chrono_tz::Tz;
 use std::collections::{HashMap, HashSet};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::time::Instant;
 
 /// Most occurrences one rule may walk through before the window ends. A
 /// daily rule from ten years ago is under 4000.
 const MAX_STEPS: usize = 50_000;
 
+/// Most times a day `BYHOUR`, `BYMINUTE` and `BYSECOND` may name: every
+/// five minutes. The crate builds a whole day's, or a year's, at once.
+const MAX_TIMES: usize = 288;
+
+/// How long one expansion may spend on rules. A 12 MB feed takes a few
+/// milliseconds; past this the rest show once, like a rule that cannot be
+/// read.
+const BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// What expanding produced.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Expanded {
     pub events: Vec<Event>,
-    /// Rules the `rrule` crate refused; their events show once, at DTSTART.
+    /// Rules that could not be followed; their events show once, at
+    /// DTSTART.
     pub bad_rules: usize,
+}
+
+/// What in a feed could not be understood, for `status`, `doctor` and the
+/// tooltip. Empty when everything was.
+pub fn warnings(feed: &Feed, x: &Expanded) -> Vec<String> {
+    let many = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
+    let mut out = vec![];
+    if x.bad_rules > 0 {
+        out.push(format!(
+            "{} could not be followed: shown only at the start",
+            many(x.bad_rules, "repeat rule")
+        ));
+    }
+    if feed.undated > 0 {
+        out.push(format!("{} without a start", many(feed.undated, "event")));
+    }
+    if !feed.unknown_zones.is_empty() {
+        let names: Vec<String> = feed
+            .unknown_zones
+            .iter()
+            .take(3)
+            .map(|z| z.chars().filter(|c| !c.is_control()).take(40).collect())
+            .collect();
+        out.push(format!(
+            "{} read as local time: {}",
+            many(feed.unknown_zones.len(), "unknown time zone"),
+            names.join(", ")
+        ));
+    }
+    out
 }
 
 /// A local wall-clock time as an instant. A time skipped by a DST change
@@ -58,12 +100,90 @@ pub fn local_date(t: i64, zone: Tz) -> NaiveDate {
         .date_naive()
 }
 
-fn rrule_tz(w: &When, local: Tz) -> rrule::Tz {
+/// The zone a series repeats in: its own, UTC, or the local one for dates
+/// and floating times.
+fn series_zone(w: &When, local: Tz) -> Tz {
     match *w {
-        When::Utc(_) => rrule::Tz::UTC,
-        When::Zoned(_, z) => rrule::Tz::Tz(z),
-        When::Date(_) | When::Floating(_) => rrule::Tz::Tz(local),
+        When::Utc(_) => chrono_tz::UTC,
+        When::Zoned(_, z) => z,
+        When::Date(_) | When::Floating(_) => local,
     }
+}
+
+/// An instant as wall-clock time.
+fn wall(t: i64, zone: Tz) -> NaiveDateTime {
+    DateTime::<Utc>::from_timestamp(t, 0)
+        .unwrap_or_default()
+        .with_timezone(&zone)
+        .naive_local()
+}
+
+/// The parts of a rule the crate reads, or `None` for one that cannot be
+/// followed: it is not ASCII (the crate slices by byte), repeats every
+/// second or every minute, would never advance, or packs a day with times.
+/// `RSCALE=GREGORIAN`, `SKIP` and `X-` parts change nothing here.
+fn usable(rule: &str) -> Option<String> {
+    if !rule.is_ascii() {
+        return None;
+    }
+    let mut parts: Vec<(String, String)> = vec![];
+    for p in rule.split(';').filter(|p| !p.trim().is_empty()) {
+        let (k, v) = p.split_once('=')?;
+        let (k, v) = (k.trim().to_ascii_uppercase(), v.trim().to_ascii_uppercase());
+        match k.as_str() {
+            "RSCALE" if v == "GREGORIAN" => {}
+            "SKIP" => {}
+            _ if k.starts_with("X-") => {}
+            _ => parts.push((k, v)),
+        }
+    }
+    let get = |k: &str| parts.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+    let interval: u32 = match get("INTERVAL") {
+        Some(v) => v.parse().ok().filter(|n| *n > 0)?,
+        None => 1,
+    };
+    if get("COUNT").is_some_and(|c| c.parse() == Ok(0)) {
+        return None;
+    }
+    match get("FREQ")? {
+        "SECONDLY" => return None,
+        "MINUTELY" if interval < 5 => return None,
+        "MINUTELY" | "HOURLY" if get("BYSETPOS").is_some() => return None,
+        _ => {}
+    }
+    let times: usize = ["BYHOUR", "BYMINUTE", "BYSECOND"]
+        .iter()
+        .map(|k| get(k).map_or(1, |v| v.split(',').count()))
+        .product();
+    if times > MAX_TIMES {
+        return None;
+    }
+    Some(
+        parts
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(";"),
+    )
+}
+
+/// Seconds between steps of an hourly or minutely rule without a count,
+/// which can start close to the window instead of walking years to it.
+fn stride(rule: &str) -> Option<i64> {
+    let get = |k: &str| {
+        rule.split(';')
+            .find_map(|p| p.split_once('=').filter(|(n, _)| *n == k))
+            .map(|(_, v)| v)
+    };
+    if get("COUNT").is_some() {
+        return None;
+    }
+    let unit = match get("FREQ")? {
+        "HOURLY" => 3600,
+        "MINUTELY" => 60,
+        _ => return None,
+    };
+    Some(unit * get("INTERVAL").map_or(Some(1), |v| v.parse().ok())?)
 }
 
 /// Splits `UNTIL=` out of a rule, since the crate insists it be UTC when
@@ -84,101 +204,159 @@ fn split_until(rule: &str) -> (String, Option<String>) {
 }
 
 /// `UNTIL` as an instant: a `Z` time, a date (through the end of that day
-/// in the series' zone), or a local time in the series' zone.
+/// in the series' zone), or a local time in the series' zone. An all-day
+/// series ends on a date, whatever time is written after it.
 fn until_instant(v: &str, start: &When, local: Tz) -> Option<i64> {
-    let zone = match *start {
-        When::Zoned(_, z) => z,
-        When::Utc(_) => chrono_tz::UTC,
-        _ => local,
-    };
-    if v.len() == 8 {
-        let d = NaiveDate::parse_from_str(v, "%Y%m%d").ok()?;
+    let zone = series_zone(start, local);
+    if v.len() == 8 || start.is_date() {
+        let d = NaiveDate::parse_from_str(v.get(..8)?, "%Y%m%d").ok()?;
         return Some(midnight(d.checked_add_days(Days::new(1))?, zone) - 1);
     }
     let t = NaiveDateTime::parse_from_str(v.get(..15)?, "%Y%m%dT%H%M%S").ok()?;
-    if v.ends_with('Z') {
+    if v.ends_with(['Z', 'z']) {
         Some(t.and_utc().timestamp())
     } else {
         Some(local_instant(t, zone))
     }
 }
 
-/// Occurrence starts of a recurring event up to `to`, or `None` when the
-/// rule cannot be read.
+/// Occurrence starts of a recurring event in `[from, to)`, or `None` when
+/// the rule cannot be followed.
 fn rule_starts(e: &RawEvent, rule: &str, local: Tz, from: i64, to: i64) -> Option<Vec<i64>> {
     let start = e.dtstart?;
-    let tz = rrule_tz(&start, local);
-    let naive = start.naive();
-    let dt_start = match tz {
-        rrule::Tz::Tz(z) => {
-            let t = local_instant(naive, z);
-            DateTime::<Utc>::from_timestamp(t, 0)?.with_timezone(&tz)
-        }
-        rrule::Tz::Local(_) => return None,
-    };
-    let (rest, until) = split_until(rule);
+    let zone = series_zone(&start, local);
+    let tz = rrule::Tz::Tz(zone);
+    let (rest, until) = split_until(&usable(rule)?);
+    let mut first = local_instant(start.naive(), zone);
     let mut r: rrule::RRule<rrule::Unvalidated> = rest.parse().ok()?;
+    let bounded = until.is_some() || rest.contains("COUNT=");
     if let Some(u) = until {
         let u = until_instant(&u, &start, local)?;
-        if u < dt_start.timestamp() {
+        if u < first {
             // Ends before it starts: only DTSTART itself.
-            return Some(vec![dt_start.timestamp()]);
+            return Some(vec![first]);
         }
         r = r.until(DateTime::<Utc>::from_timestamp(u, 0)?.with_timezone(&rrule::Tz::UTC));
     }
-    let set = r.build(dt_start).ok()?;
+    if let Some(step) = stride(&rest) {
+        // Wall-clock steps, as the crate takes them; a day short, for DST.
+        let steps = (from - 86400 - first).div_euclid(step);
+        if steps > 0 {
+            let by = Duration::try_seconds(steps.checked_mul(step)?)?;
+            first = local_instant(start.naive().checked_add_signed(by)?, zone);
+        }
+    }
+    let dt_start = DateTime::<Utc>::from_timestamp(first, 0)?.with_timezone(&tz);
+    // Limited: the crate gives up on a rule that never yields.
+    let set = r.build(dt_start).ok()?.limit();
     let mut out = vec![];
+    let mut ended = true;
     for (n, dt) in set.into_iter().enumerate() {
+        if n > MAX_STEPS {
+            return None;
+        }
         let t = dt.timestamp();
-        if t >= to || n > MAX_STEPS {
+        if t >= to {
+            ended = false;
             break;
         }
         if t >= from {
             out.push(t);
         }
     }
+    // A rule without an end does not run out: the crate gave up on it.
+    if ended && !bounded {
+        return None;
+    }
     Some(out)
 }
 
-/// The occurrence's length: all-day events in whole days, timed ones in
-/// seconds.
+/// The occurrence's length: all-day events in whole days, an end in the
+/// start's own zone in wall-clock time (22:00 to 06:00 is that on a DST
+/// night too), anything else in seconds.
+#[derive(Clone, Copy)]
 enum Length {
     Days(u64),
+    Wall(i64, Tz),
     Secs(i64),
 }
 
-fn length(e: &RawEvent, local: Tz) -> Length {
-    let Some(start) = e.dtstart else {
-        return Length::Secs(0);
-    };
-    if let When::Date(d) = start {
-        let days = match (e.dtend, e.duration) {
-            (Some(When::Date(end)), _) => (end - d).num_days(),
-            (_, Some(secs)) => secs / 86400,
-            _ => 1,
-        };
-        return Length::Days(days.max(1) as u64);
+/// Longer than any real event; keeps the arithmetic in range.
+const LONGEST: i64 = 20 * 366 * 86400;
+
+impl Length {
+    /// Of an event that says how long it is.
+    fn own(e: &RawEvent, local: Tz) -> Option<Length> {
+        let start = e.dtstart?;
+        if let When::Date(d) = start {
+            let days = match (e.dtend, e.duration) {
+                (Some(When::Date(end)), _) => (end - d).num_days(),
+                (_, Some(secs)) => secs / 86400,
+                _ => return None,
+            };
+            return Some(Length::Days(days.clamp(1, LONGEST / 86400) as u64));
+        }
+        let secs = |s: i64| s.clamp(0, LONGEST);
+        match (e.dtend, e.duration) {
+            (Some(When::Zoned(b, z)), _) if matches!(start, When::Zoned(_, y) if y == z) => {
+                Some(Length::Wall(secs((b - start.naive()).num_seconds()), z))
+            }
+            (Some(When::Floating(b)), _) if matches!(start, When::Floating(_)) => {
+                Some(Length::Wall(secs((b - start.naive()).num_seconds()), local))
+            }
+            (Some(end), _) => Some(Length::Secs(secs(
+                instant(&end, local) - instant(&start, local),
+            ))),
+            (None, Some(s)) => Some(Length::Secs(secs(s))),
+            (None, None) => None,
+        }
     }
-    match (e.dtend, e.duration) {
-        (Some(end), _) => Length::Secs((instant(&end, local) - instant(&start, local)).max(0)),
-        (None, Some(secs)) => Length::Secs(secs.max(0)),
-        (None, None) => Length::Secs(0),
+
+    fn of(e: &RawEvent, master: Option<&RawEvent>, local: Tz) -> Length {
+        let all_day = e.dtstart.is_some_and(|s| s.is_date());
+        Length::own(e, local)
+            // An instance that gives no length keeps the series'.
+            .or_else(|| {
+                master
+                    .filter(|m| m.dtstart.is_some_and(|s| s.is_date()) == all_day)
+                    .and_then(|m| Length::own(m, local))
+            })
+            .unwrap_or(if all_day {
+                Length::Days(1)
+            } else {
+                Length::Secs(0)
+            })
+    }
+
+    /// At most this many seconds, DST included.
+    fn most(self) -> i64 {
+        match self {
+            Length::Days(n) => n as i64 * 86400 + 7200,
+            Length::Wall(s, _) => s + 7200,
+            Length::Secs(s) => s,
+        }
     }
 }
 
 fn occurrence(
     e: &RawEvent,
     start: i64,
-    len: &Length,
+    len: Length,
     local: Tz,
     fallback: Option<&RawEvent>,
-    recur: Option<i64>,
+    recur: Option<(i64, bool)>,
 ) -> Event {
-    let (start, end, all_day) = match *len {
+    let (start, end, all_day) = match len {
         Length::Days(n) => {
             let d = local_date(start, local);
             let end = d.checked_add_days(Days::new(n)).unwrap_or(d);
             (midnight(d, local), midnight(end, local), true)
+        }
+        Length::Wall(s, z) => {
+            let end = wall(start, z)
+                .checked_add_signed(Duration::seconds(s))
+                .map_or(start, |t| local_instant(t, z));
+            (start, end.max(start), false)
         }
         Length::Secs(s) => (start, start + s, false),
     };
@@ -199,7 +377,13 @@ fn occurrence(
         (0, Some(m)) => m.others,
         (n, _) => n,
     };
-    let own = e.transparent || (others == 0 && link.is_none());
+    let answer = match fallback {
+        Some(m) if !e.listed => m.answer,
+        _ => e.answer,
+    };
+    // An invitation not accepted came from someone, guests shown or not.
+    let invited = answer != Answer::Yes;
+    let own = e.transparent || (others == 0 && link.is_none() && !invited);
     Event {
         uid: if e.uid.is_empty() {
             format!("{}-{}", e.summary, start)
@@ -214,8 +398,9 @@ fn occurrence(
         link,
         kind,
         own,
-        answer: e.answer,
-        recur,
+        answer,
+        recur: recur.map(|r| r.0),
+        recur_day: recur.is_some_and(|r| r.1),
     }
 }
 
@@ -223,93 +408,238 @@ fn overlaps(ev: &Event, from: i64, to: i64) -> bool {
     ev.end.max(ev.start + 1) > from && ev.start < to
 }
 
-/// Every occurrence overlapping `[from, to)`, sorted by start.
-pub fn expand(feed: &Feed, local: Tz, from: i64, to: i64) -> Expanded {
-    let mut out = Expanded::default();
-    // Moved or cancelled instances, by series and original start.
-    let mut overridden: HashMap<&str, HashSet<i64>> = HashMap::new();
-    let mut masters: HashMap<&str, &RawEvent> = HashMap::new();
-    for e in &feed.events {
-        match &e.recurrence_id {
-            Some(r) => {
-                overridden
-                    .entry(e.uid.as_str())
-                    .or_default()
-                    .insert(instant(r, local));
+/// Whether an instance is off: cancelled or declined, or silent about it in
+/// a series that is.
+fn off(e: &RawEvent, master: Option<&RawEvent>) -> bool {
+    let cancelled = |x: &RawEvent| x.status == "CANCELLED";
+    if cancelled(e) || e.declined {
+        return true;
+    }
+    master.is_some_and(|m| {
+        (e.status.is_empty() && cancelled(m)) || (!e.listed && e.others == 0 && m.declined)
+    })
+}
+
+/// A series' exceptions: the instants and dates its occurrences leave.
+#[derive(Default)]
+struct Except {
+    at: HashSet<i64>,
+    on: HashSet<NaiveDate>,
+}
+
+impl Except {
+    /// Adds a value read in the series' zone: a date takes the whole day
+    /// there, a floating time is in that zone.
+    fn add(&mut self, w: &When, series: &When, local: Tz) {
+        let zone = series_zone(series, local);
+        match *w {
+            When::Date(d) => {
+                self.on.insert(d);
             }
-            None => {
-                masters.insert(e.uid.as_str(), e);
+            When::Floating(t) => {
+                self.at.insert(local_instant(t, zone));
+            }
+            _ => {
+                self.at.insert(instant(w, local));
             }
         }
     }
 
-    for e in &feed.events {
-        let Some(start) = e.dtstart else { continue };
-        let len = length(e, local);
-        let longest = match len {
-            Length::Days(n) => n as i64 * 86400 + 7200,
-            Length::Secs(s) => s,
-        };
-        let skip = e.status == "CANCELLED" || e.declined;
+    fn has(&self, t: i64, zone: Tz) -> bool {
+        self.at.contains(&t) || (!self.on.is_empty() && self.on.contains(&local_date(t, zone)))
+    }
+}
 
+/// The occurrence an instance stands for, in its series' zone.
+fn recurrence_instant(e: &RawEvent, master: Option<&RawEvent>, local: Tz) -> Option<i64> {
+    let series = master.and_then(|m| m.dtstart).or(e.dtstart)?;
+    let zone = series_zone(&series, local);
+    Some(match e.recurrence_id? {
+        When::Floating(t) => local_instant(t, zone),
+        // A date for a timed series: its occurrence that day.
+        When::Date(d) if !series.is_date() => {
+            local_instant(d.and_time(series.naive().time()), zone)
+        }
+        w => instant(&w, local),
+    })
+}
+
+/// The events to place: of copies of one event (or one instance) only the
+/// newest, by `SEQUENCE`, and of equal ones the last. Two events that share
+/// a UID and a `SEQUENCE` but start apart both stay: missing a meeting is
+/// worse than showing one twice.
+fn newest(feed: &Feed) -> Vec<&RawEvent> {
+    type Id<'a> = (&'a str, Option<When>);
+    let mut kept: Vec<&RawEvent> = Vec::with_capacity(feed.events.len());
+    let mut at: HashMap<Id, usize> = HashMap::new();
+    for e in &feed.events {
+        if e.uid.is_empty() {
+            kept.push(e);
+            continue;
+        }
+        let id = (e.uid.as_str(), e.recurrence_id);
+        match at.get(&id).copied() {
+            Some(i) if e.sequence < kept[i].sequence => {}
+            Some(i)
+                if e.sequence > kept[i].sequence
+                    || e.recurrence_id.is_some()
+                    || e.dtstart == kept[i].dtstart =>
+            {
+                kept[i] = e;
+            }
+            _ => {
+                at.insert(id, kept.len());
+                kept.push(e);
+            }
+        }
+    }
+    kept
+}
+
+/// Every occurrence overlapping `[from, to)`, sorted by start.
+pub fn expand(feed: &Feed, local: Tz, from: i64, to: i64) -> Expanded {
+    let started = Instant::now();
+    let mut out = Expanded::default();
+    let events = newest(feed);
+    let mut masters: HashMap<&str, &RawEvent> = HashMap::new();
+    for &e in events.iter().filter(|e| e.recurrence_id.is_none()) {
+        masters.insert(e.uid.as_str(), e);
+    }
+    // Moved or cancelled instances by series, and the changes to every
+    // later one, oldest first.
+    let mut moved: HashMap<&str, HashSet<i64>> = HashMap::new();
+    let mut later: HashMap<&str, Vec<(i64, &RawEvent)>> = HashMap::new();
+    for &e in events.iter().filter(|e| e.recurrence_id.is_some()) {
+        let master = masters.get(e.uid.as_str()).copied();
+        let Some(t) = recurrence_instant(e, master, local) else {
+            continue;
+        };
+        moved.entry(e.uid.as_str()).or_default().insert(t);
+        if e.this_and_future {
+            later.entry(e.uid.as_str()).or_default().push((t, e));
+        }
+    }
+    for l in later.values_mut() {
+        l.sort_by_key(|(t, _)| *t);
+    }
+
+    for e in events {
+        let Some(start) = e.dtstart else { continue };
         if e.recurrence_id.is_some() {
             // An instance moved, renamed or cancelled: it stands on its own.
-            if skip {
+            let master = masters.get(e.uid.as_str()).copied();
+            if off(e, master) {
                 continue;
             }
+            let recur = recurrence_instant(e, master, local)
+                .map(|t| (t, e.recurrence_id.is_some_and(|r| r.is_date())));
             let ev = occurrence(
                 e,
                 instant(&start, local),
-                &len,
+                Length::of(e, master, local),
                 local,
-                masters.get(e.uid.as_str()).copied(),
-                e.recurrence_id.as_ref().map(|r| instant(r, local)),
+                master,
+                recur,
             );
             if overlaps(&ev, from, to) {
                 out.events.push(ev);
             }
             continue;
         }
-        if skip {
+        let changes = later.get(e.uid.as_str()).map_or(&[][..], |v| &v[..]);
+        if off(e, None) && changes.is_empty() {
             continue;
         }
 
-        let first = instant(&start, local);
-        let mut starts: Vec<i64> = match &e.rrule {
-            Some(rule) => match rule_starts(e, rule, local, from - longest, to) {
-                Some(s) => s,
-                None => {
-                    out.bad_rules += 1;
-                    vec![first]
-                }
-            },
-            None => vec![first],
-        };
-        starts.extend(e.rdates.iter().map(|r| instant(r, local)));
-        if starts.is_empty() {
-            continue;
-        }
-        let ex: HashSet<i64> = e.exdates.iter().map(|x| instant(x, local)).collect();
-        let ex_dates: HashSet<NaiveDate> = e
-            .exdates
+        let zone = series_zone(&start, local);
+        let len = Length::of(e, None, local);
+        // How far a change to later occurrences moves them, in wall-clock
+        // seconds, and how long they run then.
+        let shifted: Vec<(i64, &RawEvent, Duration, Length)> = changes
             .iter()
-            .filter_map(|x| match x {
-                When::Date(d) => Some(*d),
-                _ => None,
+            .filter_map(|&(t, c)| {
+                let by = wall(instant(&c.dtstart?, local), zone) - wall(t, zone);
+                Some((t, c, by, Length::of(c, Some(e), local)))
             })
             .collect();
-        let moved = overridden.get(e.uid.as_str());
+        let shift = shifted
+            .iter()
+            .map(|s| s.2.num_seconds().abs().min(LONGEST))
+            .max()
+            .unwrap_or(0);
+        let longest = shifted
+            .iter()
+            .map(|s| s.3.most())
+            .chain([len.most()])
+            .max()
+            .unwrap_or(0);
+        let (lo, hi) = (from - longest - shift, to + shift);
+
+        let first = instant(&start, local);
+        let mut starts = vec![];
+        if let Some(rule) = &e.rrule {
+            let rule = (started.elapsed() < BUDGET)
+                .then(|| {
+                    // The crate is strict about what it takes; a panic in
+                    // one rule must not cost the calendar.
+                    catch_unwind(AssertUnwindSafe(|| rule_starts(e, rule, local, lo, hi)))
+                        .ok()
+                        .flatten()
+                })
+                .flatten();
+            match rule {
+                Some(s) => starts = s,
+                None => out.bad_rules += 1,
+            }
+        }
+        // DTSTART is the first occurrence whether the rule names it or not.
+        starts.push(first);
+        let placed = |w: &When| match *w {
+            When::Floating(t) => local_instant(t, zone),
+            _ => instant(w, local),
+        };
+        starts.extend(e.rdates.iter().map(placed));
+        let periods: HashMap<i64, i64> = e
+            .periods
+            .iter()
+            .map(|(s, end)| {
+                let s = placed(s);
+                let secs = match end {
+                    PeriodEnd::Secs(n) => *n,
+                    PeriodEnd::At(w) => placed(w) - s,
+                };
+                (s, secs.clamp(0, LONGEST))
+            })
+            .collect();
+        let mut except = Except::default();
+        for x in &e.exdates {
+            except.add(x, &start, local);
+        }
+        let moved = moved.get(e.uid.as_str());
         let recurring = e.rrule.is_some() || !e.rdates.is_empty();
         starts.sort_unstable();
         starts.dedup();
         for s in starts {
-            if ex.contains(&s) || ex_dates.contains(&local_date(s, local)) {
+            if except.has(s, zone) || moved.is_some_and(|m| m.contains(&s)) {
                 continue;
             }
-            if moved.is_some_and(|m| m.contains(&s)) {
-                continue;
-            }
-            let ev = occurrence(e, s, &len, local, None, recurring.then_some(s));
+            let recur = recurring.then_some((s, start.is_date()));
+            let ev = match shifted.iter().rev().find(|c| c.0 <= s) {
+                Some(&(_, c, by, len)) => {
+                    if off(c, Some(e)) {
+                        continue;
+                    }
+                    let at = local_instant(wall(s, zone) + by, zone);
+                    occurrence(c, at, len, local, Some(e), recur)
+                }
+                None => {
+                    if off(e, None) {
+                        continue;
+                    }
+                    let len = periods.get(&s).map_or(len, |n| Length::Secs(*n));
+                    occurrence(e, s, len, local, None, recur)
+                }
+            };
             if overlaps(&ev, from, to) {
                 out.events.push(ev);
             }
@@ -487,6 +817,217 @@ mod tests {
         let x = expand(&f, Chicago, at("2026-11-10 00:00"), at("2026-11-11 00:00"));
         assert_eq!(x.bad_rules, 1);
         assert_eq!(x.events.len(), 1);
+    }
+
+    fn one(body: &str, from: &str, to: &str) -> Expanded {
+        let f = parse(
+            &cal(&format!(
+                "BEGIN:VEVENT\nUID:x\nSUMMARY:X\n{body}\nEND:VEVENT"
+            )),
+            None,
+        );
+        expand(&f, Chicago, at(from), at(to))
+    }
+
+    fn starts(x: &Expanded) -> Vec<String> {
+        titles(x).into_iter().map(|(t, _)| t).collect()
+    }
+
+    #[test]
+    fn rules_that_would_hang_or_panic_show_once() {
+        for rule in [
+            "FREQ=MINUTELY;BYSECOND=0;BYSETPOS=2",
+            "FREQ=SECONDLY",
+            "FREQ=MINUTELY",
+            "FREQ=HOURLY;BYSETPOS=2",
+            "FREQ=WEEKLY;BYDAY=\u{2013}O",
+            "FREQ=DAILY;INTERVAL=0",
+            "FREQ=DAILY;COUNT=0",
+            "FREQ=DAILY;BYMONTH=2;BYMONTHDAY=30",
+            "FREQ=YEARLY;BYHOUR=0,1,2,3,4,5,6,7;BYMINUTE=0,1,2,3,4,5,6,7,8,9;BYSECOND=0,1,2,3",
+        ] {
+            let x = one(
+                &format!("DTSTART:20261110T150000Z\nRRULE:{rule}"),
+                "2026-11-10 00:00",
+                "2026-11-12 00:00",
+            );
+            assert_eq!(x.bad_rules, 1, "{rule}");
+            assert_eq!(starts(&x), vec!["11-10 09:00"], "{rule}");
+        }
+    }
+
+    #[test]
+    fn an_old_hourly_series_reaches_today() {
+        let x = one(
+            "DTSTART;TZID=America/Chicago:20200101T003000\nRRULE:FREQ=HOURLY;INTERVAL=6",
+            "2026-11-10 00:00",
+            "2026-11-11 00:00",
+        );
+        assert_eq!(x.bad_rules, 0);
+        assert_eq!(
+            starts(&x),
+            vec!["11-10 00:30", "11-10 06:30", "11-10 12:30", "11-10 18:30"]
+        );
+    }
+
+    #[test]
+    fn dtstart_counts_even_outside_the_rule() {
+        let x = one(
+            "DTSTART;TZID=America/Chicago:20261103T090000\nRRULE:FREQ=WEEKLY;BYDAY=TH;COUNT=3",
+            "2026-11-01 00:00",
+            "2026-11-30 00:00",
+        );
+        assert_eq!(starts(&x)[0], "11-03 09:00");
+        assert_eq!(starts(&x)[1], "11-05 09:00");
+    }
+
+    #[test]
+    fn rfc7529_and_x_parts_do_not_cost_the_series() {
+        let x = one(
+            "DTSTART;TZID=America/Chicago:20261103T090000\nRRULE:RSCALE=GREGORIAN;FREQ=WEEKLY;SKIP=OMIT;X-A=1",
+            "2026-11-09 00:00",
+            "2026-11-18 00:00",
+        );
+        assert_eq!(starts(&x), vec!["11-10 09:00", "11-17 09:00"]);
+        assert_eq!(x.bad_rules, 0);
+    }
+
+    #[test]
+    fn an_all_day_until_is_a_date() {
+        let x = one(
+            "DTSTART;VALUE=DATE:20261103\nRRULE:FREQ=DAILY;UNTIL=20261105T000000Z",
+            "2026-11-01 00:00",
+            "2026-11-10 00:00",
+        );
+        assert_eq!(
+            starts(&x),
+            vec!["11-03 00:00", "11-04 00:00", "11-05 00:00"]
+        );
+    }
+
+    #[test]
+    fn exceptions_are_read_in_the_series_zone() {
+        // 08:00 Tokyo is 17:00 the day before in Chicago.
+        let x = one(
+            "DTSTART;TZID=Asia/Tokyo:20261109T080000\nRRULE:FREQ=DAILY\nEXDATE;VALUE=DATE:20261111",
+            "2026-11-09 00:00",
+            "2026-11-12 00:00",
+        );
+        assert_eq!(starts(&x), vec!["11-09 17:00", "11-11 17:00"]);
+        let x = one(
+            "DTSTART;TZID=America/New_York:20261109T100000\nRRULE:FREQ=DAILY;COUNT=3\nEXDATE:20261110T100000",
+            "2026-11-09 00:00",
+            "2026-11-13 00:00",
+        );
+        assert_eq!(starts(&x), vec!["11-09 09:00", "11-11 09:00"]);
+    }
+
+    #[test]
+    fn the_newest_copy_wins() {
+        let two = |a: &str, b: &str| {
+            let f = parse(
+                &cal(&format!("BEGIN:VEVENT\nUID:x\nSUMMARY:Old\nSEQUENCE:1\nDTSTART:20261110T150000Z\n{a}\nEND:VEVENT\nBEGIN:VEVENT\nUID:x\nSUMMARY:New\n{b}\nEND:VEVENT")),
+                None,
+            );
+            titles(&expand(
+                &f,
+                Chicago,
+                at("2026-11-10 00:00"),
+                at("2026-11-11 00:00"),
+            ))
+        };
+        assert_eq!(
+            two("", "SEQUENCE:2\nDTSTART:20261110T160000Z"),
+            vec![("11-10 10:00".to_string(), "New".to_string())]
+        );
+        assert_eq!(
+            two("", "SEQUENCE:0\nDTSTART:20261110T160000Z"),
+            vec![("11-10 09:00".to_string(), "Old".to_string())]
+        );
+        assert!(two("", "SEQUENCE:2\nSTATUS:CANCELLED\nDTSTART:20261110T150000Z").is_empty());
+        // Nothing says which is newer: show both.
+        assert_eq!(two("", "SEQUENCE:1\nDTSTART:20261110T160000Z").len(), 2);
+    }
+
+    #[test]
+    fn this_and_future_moves_the_rest() {
+        let f = parse(
+            &cal("BEGIN:VEVENT\nUID:x\nSUMMARY:Sync\nDTSTART;TZID=America/Chicago:20261014T100000\nDTEND;TZID=America/Chicago:20261014T103000\nRRULE:FREQ=WEEKLY\nEND:VEVENT\nBEGIN:VEVENT\nUID:x\nSUMMARY:Sync (later)\nRECURRENCE-ID;RANGE=THISANDFUTURE;TZID=America/Chicago:20261028T100000\nDTSTART;TZID=America/Chicago:20261028T150000\nDTEND;TZID=America/Chicago:20261028T160000\nEND:VEVENT"),
+            None,
+        );
+        let x = expand(&f, Chicago, at("2026-10-20 00:00"), at("2026-11-12 00:00"));
+        assert_eq!(
+            titles(&x),
+            vec![
+                ("10-21 10:00".into(), "Sync".into()),
+                ("10-28 15:00".into(), "Sync (later)".into()),
+                // Across the end of DST: still 15:00.
+                ("11-04 15:00".into(), "Sync (later)".into()),
+                ("11-11 15:00".into(), "Sync (later)".into()),
+            ]
+        );
+        assert_eq!(x.events[2].end - x.events[2].start, 3600);
+        assert_eq!(x.events[2].recur, Some(at("2026-11-04 10:00")));
+    }
+
+    #[test]
+    fn an_instance_silent_about_it_follows_its_series() {
+        let f = parse(
+            &cal("X-WR-CALNAME:me@example.com\nBEGIN:VEVENT\nUID:x\nSUMMARY:Sync\nDTSTART:20261109T150000Z\nDTEND:20261109T153000Z\nRRULE:FREQ=DAILY\nATTENDEE;PARTSTAT=DECLINED:mailto:me@example.com\nATTENDEE:mailto:you@example.com\nEND:VEVENT\nBEGIN:VEVENT\nUID:x\nRECURRENCE-ID:20261110T150000Z\nDTSTART:20261110T160000Z\nEND:VEVENT\nBEGIN:VEVENT\nUID:x\nRECURRENCE-ID:20261111T150000Z\nDTSTART:20261111T160000Z\nATTENDEE;PARTSTAT=ACCEPTED:mailto:me@example.com\nEND:VEVENT"),
+            None,
+        );
+        let x = expand(&f, Chicago, at("2026-11-09 00:00"), at("2026-11-13 00:00"));
+        assert_eq!(starts(&x), vec!["11-11 10:00"]);
+        // It gave no end: the series' half hour.
+        assert_eq!(x.events[0].end - x.events[0].start, 1800);
+    }
+
+    #[test]
+    fn lengths_follow_the_clock() {
+        // First held on the night DST ends: 22:00 to 06:00 every week.
+        let x = one(
+            "DTSTART;TZID=America/Chicago:20261031T220000\nDTEND;TZID=America/Chicago:20261101T060000\nRRULE:FREQ=WEEKLY",
+            "2026-10-31 12:00",
+            "2026-11-08 12:00",
+        );
+        let ends: Vec<i64> = x.events.iter().map(|e| e.end).collect();
+        assert_eq!(ends, vec![at("2026-11-01 06:00"), at("2026-11-08 06:00")]);
+        let x = one(
+            "DTSTART:20261110T150000Z\nDTEND:20261110T153000Z\nRDATE;VALUE=PERIOD:20261111T150000Z/PT3H,20261112T150000Z/20261112T170000Z",
+            "2026-11-10 00:00",
+            "2026-11-13 00:00",
+        );
+        let mins: Vec<i64> = x.events.iter().map(|e| (e.end - e.start) / 60).collect();
+        assert_eq!(mins, vec![30, 180, 120]);
+    }
+
+    #[test]
+    fn an_unanswered_invitation_is_a_meeting() {
+        let f = parse(
+            &cal("X-WR-CALNAME:me@example.com\nBEGIN:VEVENT\nUID:a\nSUMMARY:A\nDTSTART:20261110T150000Z\nATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:me@example.com\nEND:VEVENT\nBEGIN:VEVENT\nUID:b\nSUMMARY:B\nDTSTART:20261110T160000Z\nATTENDEE;PARTSTAT=ACCEPTED:mailto:me@example.com\nEND:VEVENT\nBEGIN:VEVENT\nUID:c\nSUMMARY:C\nDTSTART:20261110T170000Z\nORGANIZER:mailto:boss@example.com\nATTENDEE;PARTSTAT=ACCEPTED:mailto:me@example.com\nEND:VEVENT"),
+            None,
+        );
+        let x = expand(&f, Chicago, at("2026-11-10 00:00"), at("2026-11-11 00:00"));
+        let own: Vec<bool> = x.events.iter().map(|e| e.own).collect();
+        assert_eq!(own, vec![false, true, false]);
+    }
+
+    #[test]
+    fn warnings_say_what_was_not_understood() {
+        let f = parse(
+            &cal("BEGIN:VEVENT\nUID:a\nDTSTART;TZID=Mars/Olympus:20261110T150000\nRRULE:FREQ=SOMETIMES\nEND:VEVENT\nBEGIN:VEVENT\nUID:b\nEND:VEVENT"),
+            None,
+        );
+        let x = expand(&f, Chicago, at("2026-11-10 00:00"), at("2026-11-11 00:00"));
+        assert_eq!(
+            warnings(&f, &x),
+            vec![
+                "1 repeat rule could not be followed: shown only at the start",
+                "1 event without a start",
+                "1 unknown time zone read as local time: Mars/Olympus",
+            ]
+        );
+        assert!(warnings(&Feed::default(), &Expanded::default()).is_empty());
     }
 
     #[test]

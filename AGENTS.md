@@ -62,7 +62,12 @@ somewhere else with `TIMETABLE_RUNTIME_DIR`, `TIMETABLE_STATE_DIR` and
   on an auth failure and on `refresh`; `notify-send`, the opener and the
   Hyprland dispatch run only when something is due or asked for.
 - Nothing may stall the bar stream. The lock that feeds the bar is held for
-  memory work only: parse and expand happen before it is taken.
+  memory work only: parse and expand happen before it is taken, files are
+  written by the writer thread, and each subscriber has its own.
+- Nothing fails calmly. What could not be read or understood is an error or
+  a warning the user can see, never an empty day.
+- A feed is untrusted: its text is never an option, markup or a pattern, and
+  no rule in it may hang or kill the reader (`expand::usable`).
 - No one-second polling. The ticker wakes at the next minute, and every
   second only while a focus block runs.
 - All-day events are never "next" and never get reminders.

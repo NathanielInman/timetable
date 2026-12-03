@@ -32,6 +32,9 @@ pub struct Event {
     /// it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recur: Option<i64>,
+    /// That start was a date, not a time: how Google names it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recur_day: bool,
 }
 
 /// Your reply to an invitation.

@@ -126,17 +126,32 @@ back to `calendar.future_days` ahead, local midnights):
 
 - `RRULE` goes through the `rrule` crate. `UNTIL` is taken out of the rule
   first and turned into a UTC instant (a `Z` time as is, a date as the end
-  of that day in the series' zone, a local time in the series' zone),
-  because the crate insists on UTC and feeds do not always comply. A rule
-  that ends before it starts yields only `DTSTART`. A rule the crate
-  refuses shows once, at `DTSTART`, and is counted in the log. Walking a
-  rule stops at the window's end (and after 50,000 steps).
-- `RDATE` adds starts; `EXDATE` (several per line, several lines) removes
-  them by instant, and a date-valued `EXDATE` removes that local day.
+  of that day in the series' zone, a local time in the series' zone; for an
+  all-day series only its date counts), because the crate insists on UTC and
+  feeds do not always comply. A rule that ends before it starts yields only
+  `DTSTART`, which always counts, in the rule or not. `RSCALE=GREGORIAN`,
+  `SKIP` and `X-` parts are left out.
+- A rule that cannot be followed shows once, at `DTSTART`, and is a
+  warning: the crate refuses it or panics on it, it is not ASCII, it
+  repeats every second or more often than every 5 minutes, it uses
+  `BYSETPOS` below a day, names over 288 times a day, has `INTERVAL=0` or
+  `COUNT=0`, never yields, or takes over 50,000 steps. Hourly and minutely
+  rules without a `COUNT` start near the window instead of walking to it,
+  and one expansion spends at most 10 seconds on rules.
+- `RDATE` adds starts (a period keeps its own end); `EXDATE` (several per
+  line, several lines) removes them by instant, and a date-valued `EXDATE`
+  removes that day in the series' zone. Floating `RDATE`, `EXDATE` and
+  `RECURRENCE-ID` values are in the series' zone.
 - An event with `RECURRENCE-ID` is an instance on its own: the master's
   occurrence at that original start is removed, and the instance is placed
   at its own `DTSTART` unless it is cancelled or declined. Missing fields
-  (title, location, link) come from the master.
+  (title, location, link, length, status, guests and your answer) come from
+  the master. With `RANGE=THISANDFUTURE` it also moves every later
+  occurrence by the same wall-clock shift, with its length and fields.
+- Of copies of one event (same UID and `RECURRENCE-ID`) the highest
+  `SEQUENCE` wins, and of equal ones the last. Two events that share a UID
+  and a `SEQUENCE` but start apart both show: missing a meeting is worse
+  than seeing it twice.
 - `STATUS:CANCELLED` drops the event (or the instance).
 - **Declined:** an `ATTENDEE` whose address is the owner's with
   `PARTSTAT=DECLINED` drops the event (or the instance; the rest of the
@@ -144,7 +159,8 @@ back to `calendar.future_days` ahead, local midnights):
   Google address (`/ical/<id>/private-...`, percent-decoded), else the
   feed's `X-WR-CALNAME` when it contains `@`.
 - Length: `DTEND` minus `DTSTART`, else `DURATION`, else zero; all-day
-  events in whole days (at least one), so a DST change does not shift them.
+  events in whole days (at least one), and a start and an end in one zone
+  in wall-clock time, so a DST change does not shift them.
 - **Answer:** the owner's `PARTSTAT=TENTATIVE` is `maybe` and
   `NEEDS-ACTION` is `unanswered`; both still show.
 - **Own time:** `TRANSP:TRANSPARENT`, or no attendee besides the owner
@@ -157,6 +173,10 @@ Own time is yours, not a meeting: it is never next, never `soon`, `now`
 or `in`, gets no reminders and counts as free for gaps, "free until" and
 focus blocks, so a focus block can run through a Focus time hold to the
 next real meeting.
+
+What could not be understood (rules, zones, events without a start) is in
+the snapshot's `warnings`: `status` and `doctor` list them, the drawer
+shows them and the tooltip points there.
 
 Only occurrences overlapping the window are kept, sorted by start. A
 12 MB feed with about 3,000 events parses in about 25 ms and expands in a
