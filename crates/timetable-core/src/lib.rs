@@ -1,7 +1,7 @@
 //! Everything Timetable knows that is not the daemon or drawing: where
 //! files live, the config, iCal parsing and recurrence, meeting links, the
-//! agenda logic (states, gaps, focus blocks, reminders), fetching, the
-//! socket protocol and the waybar reader.
+//! agenda logic (states, gaps, focus blocks, reminders), what the drawer
+//! shows of it, fetching, the socket protocol and the waybar reader.
 
 pub mod agenda;
 pub mod config;
@@ -15,6 +15,7 @@ pub mod protocol;
 pub mod sys;
 pub mod text;
 pub mod transport;
+pub mod view;
 pub mod waybar;
 pub mod zones;
 

@@ -352,8 +352,8 @@ end = "18:00"
 min_gap = 15           # shortest gap drawn as free, in minutes
 
 [drawer]
-width = 0.6            # of the monitor; above 1 it is pixels (420)
-max_height = 0.85
+width = 0.6            # of the monitor; above 1 it is pixels (the timeline view needs about 900)
+max_height = 0.85      # of the monitor; past it the drawer scrolls
 gap = 8
 calendar_hint = "right-click the clock for the month"   # the footer's last words
 

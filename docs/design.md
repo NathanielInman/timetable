@@ -376,7 +376,17 @@ click on its own monitor closes it and is spent.
 
 The panel is `drawer.width` wide: a fraction of the monitor when 1 or
 less (0.6 by default), else logical pixels. Long text ellipsizes and
-never widens it.
+never widens it; the timeline view needs about 900 pixels and takes them.
+It is as tall as its content up to `drawer.max_height` of the monitor, and
+past that everything between the header and the footer scrolls.
+
+Anything the daemon could not do for a click or a key shows under the
+header for 8 seconds. When the daemon goes away the drawer says so, keeps
+what it last knew and turns its buttons off. A config or stylesheet change
+applies at once, and is checked for again (links followed) as the drawer
+opens; a config that cannot be read leaves the last good one in place. What
+the drawer decides before it draws is in `view.rs` in the core, where it is
+tested.
 
 The drawer redraws every second while open. The day runs from `day.start`
 to `day.end`, widened to whole hours that fit today's timed events, and is
@@ -384,7 +394,8 @@ shown one of two ways; a button beside it and `v` switch, and the choice
 is kept in the state directory:
 
 - **Strip** (the default): a band across the drawer with the rest of
-  today listed under it. Every hour is ruled and labeled, the now line
+  today listed under it: what has not ended and the one that ended last.
+  Every local hour is ruled and labeled, the now line
   carries the time, and overlapping events split the band into lanes
   (`agenda::lanes`).
 - **Timeline**: the zones, the next meeting and focus in the left column,
@@ -404,9 +415,10 @@ Every event in the day, each row and the card's title opens the event in
 Google Calendar on a click (see Editing in Google Calendar).
 
 `‹` and `›` beside the day (and the arrow keys) step to any day, and
-**Today** (and `t`) comes back. Another day lists all of its events, its
-all-day ones first; tomorrow's header says how much is free and a past
-day's does not. The next meeting and focus cards stay about now, and the
+**Today** (and `t`) comes back. Another day lists all of its events, and
+the header's all-day line is the day's on show, in both views; tomorrow's
+header says how much is free and a past day's does not. A day that is not
+read yet never shows as free. The next meeting and focus cards stay about now, and the
 drawer opens on today again after it closes.
 
 ### The month
@@ -453,9 +465,11 @@ Days inside the agenda's window (`calendar.past_days` back to
 `calendar.future_days` ahead) come from the snapshot. For the rest the
 drawer sends `range` with the six-week span of the month it needs, on a
 thread of its own, and draws what it has until the answer comes ("reading"
-in the meantime). It keeps the last six answers and drops them, and the
-spans it asked for, when the calendar is read again or the config changes;
-a failed request is not repeated until then. An event in both is taken
+in the meantime, with no free time, and "Not read yet" in the tooltips). It
+keeps the last six answers and drops them, and the spans it asked for, when
+the calendar is read again, the config changes or the daemon goes away. A
+span pushed out by newer ones is asked for again; a failed request shows as
+such and is not repeated until the next read. An event in both is taken
 from the snapshot. Children are
 placed at fractions of the space they get (`canvas.rs`), so the day fills
 any width. Copy link uses the Wayland clipboard; the drawer stays

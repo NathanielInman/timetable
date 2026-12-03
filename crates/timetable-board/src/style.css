@@ -176,6 +176,8 @@ window.timetable * { font-family: inherit; }
 .timeline .ev { font-size: 10.5px; padding: 2px 6px; }
 .timeline .gap label { padding: 3px 6px; }
 
+/* `view` is also a GTK class, which paints a light background. */
+.btns.view { background: none; }
 .btns.view button { padding: 1px 9px; font-size: 10.5px; }
 
 /* ---- the Day | Month switch: the same place in both views ---- */

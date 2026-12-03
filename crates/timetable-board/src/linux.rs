@@ -35,11 +35,10 @@ fn provider(
 
 /// Applies the theme layers in order: built-in, the bar's look, the user's
 /// own stylesheet.
-pub fn apply_styles() {
-    let (cfg, _) = Config::load();
+pub fn apply_styles(cfg: &Config) {
     if let Some(p) = provider(&THEME, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 1) {
         let bar = timetable_core::waybar::load_theme();
-        p.load_from_string(&crate::theme::css(bar.as_ref(), &cfg));
+        p.load_from_string(&crate::theme::css(bar.as_ref(), cfg));
     }
     if let Some(p) = provider(&USER, gtk::STYLE_PROVIDER_PRIORITY_USER) {
         let user = std::fs::read_to_string(timetable_core::paths::style_file()).unwrap_or_default();
@@ -47,20 +46,42 @@ pub fn apply_styles() {
     }
 }
 
-fn watch(path: std::path::PathBuf, on_change: impl Fn() + 'static) {
-    let file = gio::File::for_path(&path);
-    if let Ok(m) = file.monitor_file(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE) {
-        m.connect_changed(move |_, _, _, ev| {
-            if matches!(
-                ev,
-                gio::FileMonitorEvent::ChangesDoneHint
-                    | gio::FileMonitorEvent::Created
-                    | gio::FileMonitorEvent::Deleted
-            ) {
-                on_change();
-            }
-        });
-        WATCHES.with(|w| w.borrow_mut().push(m));
+/// The files the drawer's look and behavior come from.
+fn watched() -> [std::path::PathBuf; 3] {
+    [
+        timetable_core::waybar::style_path(),
+        timetable_core::paths::style_file(),
+        timetable_core::paths::config_file(),
+    ]
+}
+
+/// When each watched file last changed, links followed: a drawer about to
+/// show compares it, so it never opens with an old config whatever a file
+/// watch missed.
+pub fn stamp() -> [Option<std::time::SystemTime>; 3] {
+    watched().map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+}
+
+fn watch(path: std::path::PathBuf, on_change: impl Fn() + Clone + 'static) {
+    // A dot-files link reports nothing when the file it points at changes:
+    // watch that one too.
+    let real = std::fs::canonicalize(&path).ok().filter(|r| *r != path);
+    for path in [Some(path), real].into_iter().flatten() {
+        let on_change = on_change.clone();
+        let file = gio::File::for_path(&path);
+        if let Ok(m) = file.monitor_file(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE) {
+            m.connect_changed(move |_, _, _, ev| {
+                if matches!(
+                    ev,
+                    gio::FileMonitorEvent::ChangesDoneHint
+                        | gio::FileMonitorEvent::Created
+                        | gio::FileMonitorEvent::Deleted
+                ) {
+                    on_change();
+                }
+            });
+            WATCHES.with(|w| w.borrow_mut().push(m));
+        }
     }
 }
 
@@ -77,6 +98,9 @@ fn connection(tx: async_channel::Sender<Msg>) {
                     }
                     Err(_) => break,
                 }
+            }
+            if tx.send_blocking(Msg::Disconnected).is_err() {
+                return;
             }
         }
         std::thread::sleep(Duration::from_millis(800));
@@ -111,7 +135,7 @@ pub fn main() -> glib::ExitCode {
                 gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
             );
         }
-        apply_styles();
+        apply_styles(&Config::load().0);
         let (tx, rx) = async_channel::unbounded::<Msg>();
         // One drawer open at a time across the apps: another app's drawer
         // opening closes this one.
@@ -124,11 +148,7 @@ pub fn main() -> glib::ExitCode {
             .ok()
         };
         let drawer = Drawer::new(app, tx.clone());
-        for path in [
-            timetable_core::waybar::style_path(),
-            timetable_core::paths::style_file(),
-            timetable_core::paths::config_file(),
-        ] {
+        for path in watched() {
             let tx = tx.clone();
             watch(path, move || {
                 let _ = tx.send_blocking(Msg::Restyle);

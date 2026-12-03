@@ -21,14 +21,16 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::{Rc, Weak};
 use std::time::Duration;
+use std::time::Instant;
 use timetable_core::agenda::{self, Span, State};
 use timetable_core::config::Config;
-use timetable_core::expand::{self, local_date};
+use timetable_core::expand::{self, local_date, midnight};
 use timetable_core::links;
 use timetable_core::model::{Answer, Event, Focus, Snapshot, Source};
 use timetable_core::paths;
 use timetable_core::protocol::{Event as BoardEvent, FocusAction, OpenView, Request};
 use timetable_core::text::{ago, countdown, minutes};
+use timetable_core::view::{self, Loaded, RangeCache};
 
 pub enum Msg {
     /// Another app's drawer opened: close this one.
@@ -36,6 +38,10 @@ pub enum Msg {
     Event(BoardEvent),
     /// A watched stylesheet or the config changed.
     Restyle,
+    /// The daemon went away.
+    Disconnected,
+    /// What was asked for could not be done, and why.
+    Failed(String),
     /// The daemon's answer to a `range` request: `None` when it failed.
     Range {
         span: Span,
@@ -58,8 +64,8 @@ const RIB_H: f64 = 15.0;
 const MINI_H: i32 = 12;
 /// How far the cursor may wander from today, either way.
 const MAX_DAYS: i64 = 36500;
-/// Months of expanded events the drawer keeps.
-const RANGES_KEPT: usize = 6;
+/// How long the drawer says what went wrong.
+const FLASH: Duration = Duration::from_secs(8);
 
 /// How the drawer shows the day.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,6 +116,8 @@ struct Day<'a> {
     gaps: Vec<(i64, i64)>,
     next: Option<String>,
     focus: Option<Focus>,
+    /// Events open in Google Calendar, through this.
+    open: Option<&'a async_channel::Sender<Msg>>,
 }
 
 impl Day<'_> {
@@ -119,11 +127,8 @@ impl Day<'_> {
     }
 
     /// Whole hours in the day.
-    fn hours(&self) -> impl Iterator<Item = i64> + '_ {
-        let first = self.s0 + (3600 - self.s0.rem_euclid(3600)) % 3600;
-        (0..)
-            .map(move |i| first + i * 3600)
-            .take_while(move |t| *t <= self.s1)
+    fn hours(&self) -> Vec<i64> {
+        view::hours((self.s0, self.s1), self.zone)
     }
 
     fn event(&self, e: &Event, text: &str) -> gtk::Label {
@@ -149,13 +154,19 @@ impl Day<'_> {
             (false, Some(a)) => format!(" ({a})"),
             (false, None) => String::new(),
         };
-        l.set_tooltip_text(Some(&format!(
-            "{} to {}  {}{note}\n{EDIT_TIP}",
+        let tip = format!(
+            "{} to {}  {}{note}",
             hhmm(e.start, self.zone),
             hhmm(e.end, self.zone),
             e.title_or_default()
-        )));
-        editable(&l, e.key());
+        );
+        match self.open {
+            Some(tx) => {
+                l.set_tooltip_text(Some(&format!("{tip}\n{EDIT_TIP}")));
+                editable(&l, e.key(), tx);
+            }
+            None => l.set_tooltip_text(Some(&tip)),
+        }
         l
     }
 
@@ -207,21 +218,41 @@ const EDIT_TIP: &str = "Click to open it in Google Calendar";
 
 /// A click opens the event in Google Calendar, where it is edited: the
 /// drawer only shows the calendar.
-fn editable(w: &impl IsA<gtk::Widget>, key: String) {
+fn editable(w: &impl IsA<gtk::Widget>, key: String, tx: &async_channel::Sender<Msg>) {
     w.add_css_class("editable");
     w.set_cursor_from_name(Some("pointer"));
     let click = gtk::GestureClick::new();
+    let tx = tx.clone();
     click.connect_released(move |g, _, _, _| {
         g.set_state(gtk::EventSequenceState::Claimed);
-        send_quiet(Request::Open {
-            key: Some(key.clone()),
-            dry_run: false,
-        });
+        send(
+            &tx,
+            Request::Open {
+                key: Some(key.clone()),
+                dry_run: false,
+            },
+        );
     });
     w.add_controller(click);
 }
 
-fn send_quiet(req: Request) {
+/// Asks the daemon, on a thread of its own. What it could not do comes back
+/// to be shown: a click that does nothing says why.
+fn send(tx: &async_channel::Sender<Msg>, req: Request) {
+    let tx = tx.clone();
+    std::thread::spawn(move || {
+        let failed = match timetable_core::protocol::request(&req) {
+            Ok(r) => r.error,
+            Err(e) => Some(format!("{e:#}")),
+        };
+        if let Some(e) = failed {
+            let _ = tx.send_blocking(Msg::Failed(e));
+        }
+    });
+}
+
+/// Tells the daemon something nobody is waiting on.
+fn tell(req: Request) {
     std::thread::spawn(move || {
         let _ = timetable_core::protocol::request(&req);
     });
@@ -326,12 +357,6 @@ fn nav_box(buttons: &[&gtk::Button]) -> gtk::Box {
     b
 }
 
-/// Events the daemon expanded for a span the agenda does not cover.
-struct Fetched {
-    span: Span,
-    events: Vec<Event>,
-}
-
 /// What a button does.
 type Action = Box<dyn Fn(&Rc<Drawer>)>;
 
@@ -352,6 +377,12 @@ pub struct Drawer {
     visible: Cell<bool>,
     snap: RefCell<Option<Snapshot>>,
     cfg: RefCell<Config>,
+    /// The daemon answers.
+    connected: Cell<bool>,
+    /// Something that just went wrong, and when.
+    flash: RefCell<Option<(String, Instant)>>,
+    /// When the config and the stylesheets last changed, as applied.
+    stamp: Cell<[Option<std::time::SystemTime>; 3]>,
 
     lamp: gtk::Label,
     sub: gtk::Label,
@@ -385,6 +416,8 @@ pub struct Drawer {
     today_btn: gtk::Button,
     body: gtk::Box,
     cols: gtk::Box,
+    /// Around both, when they do not fit.
+    scroll: gtk::ScrolledWindow,
     left: gtk::Box,
     right: gtk::Box,
     today: gtk::Box,
@@ -422,8 +455,7 @@ pub struct Drawer {
 
     /// Months the daemon expanded, newest last, and the spans asked for.
     /// Both are dropped when the calendar is read again.
-    ranges: RefCell<Vec<Fetched>>,
-    asked: RefCell<Vec<Span>>,
+    ranges: RefCell<RangeCache>,
     ranges_for: Cell<Option<f64>>,
 }
 
@@ -480,9 +512,13 @@ impl Drawer {
 
         let allday = label("", &["allday"]);
         allday.set_wrap(true);
+        allday.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        allday.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        allday.set_lines(2);
         allday.set_visible(false);
         let notice = label("", &["notice"]);
         notice.set_wrap(true);
+        notice.set_wrap_mode(gtk::pango::WrapMode::WordChar);
         notice.set_visible(false);
 
         // ---- zones
@@ -668,8 +704,18 @@ impl Drawer {
         panel.append(&header);
         panel.append(&allday);
         panel.append(&notice);
-        panel.append(&body);
-        panel.append(&cols);
+        // Everything between the header and the footer scrolls when the
+        // monitor (or `drawer.max_height`) has no room for it.
+        let middle = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        middle.append(&body);
+        middle.append(&cols);
+        let scroll = gtk::ScrolledWindow::new();
+        scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+        scroll.set_propagate_natural_height(true);
+        scroll.set_propagate_natural_width(true);
+        scroll.set_vexpand(true);
+        scroll.set_child(Some(&middle));
+        panel.append(&scroll);
         panel.append(&foot);
 
         let spring = Spring::new(&panel, Motion::PANEL);
@@ -692,6 +738,9 @@ impl Drawer {
             visible: Cell::new(false),
             snap: RefCell::new(None),
             cfg: RefCell::new(cfg),
+            connected: Cell::new(false),
+            flash: RefCell::new(None),
+            stamp: Cell::new(crate::linux::stamp()),
             lamp,
             sub,
             chip,
@@ -718,6 +767,7 @@ impl Drawer {
             today_btn,
             body,
             cols,
+            scroll,
             left,
             right,
             today,
@@ -748,8 +798,7 @@ impl Drawer {
             mini_grid,
             mini_sig: RefCell::new(String::new()),
             steps,
-            ranges: RefCell::new(vec![]),
-            asked: RefCell::new(vec![]),
+            ranges: RefCell::new(RangeCache::default()),
             ranges_for: Cell::new(None),
         });
         *d.me.borrow_mut() = Rc::downgrade(&d);
@@ -799,7 +848,6 @@ impl Drawer {
         self.cols.set_visible(!flat);
         let strip = view == View::Strip;
         self.strip.set_visible(strip);
-        self.rows.set_visible(strip);
         self.timeline.set_visible(!strip);
         let (text, tip) = match view {
             View::Strip => ("Timeline", "Show the day as a timeline beside the rest (v)"),
@@ -813,6 +861,7 @@ impl Drawer {
         };
         on.add_css_class("on");
         off.remove_css_class("on");
+        self.scroll.vadjustment().set_value(0.0);
         self.clear_sigs();
     }
 
@@ -844,6 +893,7 @@ impl Drawer {
             return;
         }
         self.offset.set(to);
+        self.scroll.vadjustment().set_value(0.0);
         self.clear_sigs();
         if self.visible.get() {
             self.render();
@@ -889,8 +939,8 @@ impl Drawer {
 
     /// Events overlapping `span`: the snapshot's inside the agenda's window,
     /// joined by those the daemon expanded for the month holding `month`
-    /// outside it. `false` while that month is still on its way.
-    fn events_in(&self, s: &Snapshot, span: Span, month: NaiveDate) -> (Vec<Event>, bool) {
+    /// outside it, and whether that month is there.
+    fn events_in(&self, s: &Snapshot, span: Span, month: NaiveDate) -> (Vec<Event>, Loaded) {
         let (window, grid) = {
             let cfg = self.cfg.borrow();
             let zone = cfg.local_zone();
@@ -906,36 +956,44 @@ impl Drawer {
         };
         let over = |e: &Event| e.start < span.1 && e.end.max(e.start + 1) > span.0;
         let mut out: Vec<Event> = s.events.iter().filter(|e| over(e)).cloned().collect();
-        if s.source == Source::None || (span.0 >= window.0 && span.1 <= window.1) {
-            return (out, true);
+        if s.source == Source::None {
+            return (out, Loaded::Ready);
         }
-        let ranges = self.ranges.borrow();
-        let Some(r) = ranges
-            .iter()
-            .find(|r| r.span.0 <= span.0 && span.1 <= r.span.1)
-        else {
+        // Nothing is known before the first read.
+        if !s.has_calendar() {
+            return (
+                out,
+                match s.error {
+                    Some(_) => Loaded::Failed,
+                    None => Loaded::Reading,
+                },
+            );
+        }
+        if span.0 >= window.0 && span.1 <= window.1 {
+            return (out, Loaded::Ready);
+        }
+        let mut ranges = self.ranges.borrow_mut();
+        let Some(far) = ranges.covering(span) else {
+            let (state, ask) = ranges.want(grid);
             drop(ranges);
-            self.ask(grid);
-            return (out, false);
+            if ask {
+                self.ask(grid);
+            }
+            return (out, state);
         };
         // The same event from both: the snapshot's copy is the fresher.
         let have: HashSet<String> = out.iter().map(|e| e.key()).collect();
         out.extend(
-            r.events
-                .iter()
+            far.iter()
                 .filter(|e| over(e) && !have.contains(&e.key()))
                 .cloned(),
         );
         out.sort_by_key(|e| (e.start, e.end));
-        (out, true)
+        (out, Loaded::Ready)
     }
 
-    /// Asks the daemon to expand a span, once, on a thread of its own.
+    /// Asks the daemon to expand a span, on a thread of its own.
     fn ask(&self, span: Span) {
-        if self.asked.borrow().contains(&span) {
-            return;
-        }
-        self.asked.borrow_mut().push(span);
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let events = timetable_core::protocol::request(&Request::Range {
@@ -953,7 +1011,6 @@ impl Drawer {
     /// changed.
     fn drop_ranges(&self) {
         self.ranges.borrow_mut().clear();
-        self.asked.borrow_mut().clear();
     }
 
     fn toggle_view(&self) {
@@ -1000,8 +1057,6 @@ impl Drawer {
         bind(&self.copy_btn, Box::new(|d| d.copy()));
         {
             let t = &self.next_title;
-            t.add_css_class("editable");
-            t.set_cursor_from_name(Some("pointer"));
             let click = gtk::GestureClick::new();
             let w = Rc::downgrade(self);
             click.connect_released(move |_, _, _, _| {
@@ -1030,14 +1085,7 @@ impl Drawer {
         }
         bind(&self.day_btn, Box::new(|d| d.set_mode(OpenView::Day)));
         bind(&self.month_btn, Box::new(|d| d.set_mode(OpenView::Month)));
-        bind(
-            &self.focus_btn,
-            Box::new(|_| {
-                send_quiet(Request::Focus {
-                    action: FocusAction::Toggle,
-                })
-            }),
-        );
+        bind(&self.focus_btn, Box::new(|d| d.toggle_focus()));
         {
             let keys = gtk::EventControllerKey::new();
             // Before any focused button: Enter and Space belong to the month.
@@ -1064,10 +1112,61 @@ impl Drawer {
         });
     }
 
+    fn toggle_focus(&self) {
+        send(
+            &self.tx,
+            Request::Focus {
+                action: FocusAction::Toggle,
+            },
+        );
+    }
+
+    /// Takes the config and the stylesheets as they are now. A config that
+    /// cannot be read leaves the last good one in place, as the daemon does.
+    fn reload(&self) {
+        self.stamp.set(crate::linux::stamp());
+        if let Ok(cfg) = Config::read() {
+            self.stage
+                .set_geometry(cfg.drawer.width, cfg.drawer.max_height, cfg.drawer.gap);
+            *self.cfg.borrow_mut() = cfg;
+        }
+        crate::linux::apply_styles(&self.cfg.borrow());
+        self.drop_ranges();
+        self.zones_sig.borrow_mut().clear();
+        self.clear_sigs();
+        if self.visible.get() {
+            self.render();
+        }
+    }
+
     pub fn handle(self: &Rc<Self>, msg: Msg) {
         match msg {
             Msg::OtherDrawerOpened => self.hide(),
+            Msg::Disconnected => {
+                if self.connected.replace(false) {
+                    self.drop_ranges();
+                    self.clear_sigs();
+                    if self.visible.get() {
+                        self.render();
+                    }
+                }
+            }
+            Msg::Failed(e) => {
+                *self.flash.borrow_mut() = Some((e, Instant::now()));
+                if self.visible.get() {
+                    self.render();
+                }
+            }
+            Msg::Event(BoardEvent::Quit) => {
+                if self.visible.get() {
+                    self.outside.closing();
+                }
+                if let Some(app) = self.window.application() {
+                    app.quit();
+                }
+            }
             Msg::Event(BoardEvent::Snapshot { snapshot }) => {
+                self.connected.set(true);
                 if self.ranges_for.replace(snapshot.fetched_at) != snapshot.fetched_at {
                     self.drop_ranges();
                 }
@@ -1096,35 +1195,14 @@ impl Drawer {
                 }
             }
             Msg::Range { span, events } => {
-                // A failed request stays asked: it is tried again after the
-                // next read, not in a loop.
-                if let Some(events) = events {
-                    let mut r = self.ranges.borrow_mut();
-                    r.retain(|f| f.span != span);
-                    r.push(Fetched { span, events });
-                    let extra = r.len().saturating_sub(RANGES_KEPT);
-                    r.drain(..extra);
-                }
+                self.ranges.borrow_mut().answer(span, events);
                 self.clear_sigs();
                 if self.visible.get() {
                     self.render();
                 }
             }
             Msg::Event(BoardEvent::Hide) => self.hide(),
-            Msg::Event(BoardEvent::Quit) => std::process::exit(0),
-            Msg::Restyle => {
-                crate::linux::apply_styles();
-                let (cfg, _) = Config::load();
-                self.stage
-                    .set_geometry(cfg.drawer.width, cfg.drawer.max_height, cfg.drawer.gap);
-                *self.cfg.borrow_mut() = cfg;
-                self.drop_ranges();
-                self.zones_sig.borrow_mut().clear();
-                self.clear_sigs();
-                if self.visible.get() {
-                    self.render();
-                }
-            }
+            Msg::Restyle => self.reload(),
         }
     }
 
@@ -1149,10 +1227,8 @@ impl Drawer {
             gdk::Key::j => self.join(),
             gdk::Key::c => self.copy(),
             gdk::Key::e => self.edit(),
-            gdk::Key::f => send_quiet(Request::Focus {
-                action: FocusAction::Toggle,
-            }),
-            gdk::Key::r => send_quiet(Request::Refresh),
+            gdk::Key::f => self.toggle_focus(),
+            gdk::Key::r => send(&self.tx, Request::Refresh),
             gdk::Key::v => self.toggle_view(),
             gdk::Key::Left => self.step_day(-1),
             gdk::Key::Right => self.step_day(1),
@@ -1164,6 +1240,9 @@ impl Drawer {
 
     fn show(self: &Rc<Self>, anchor: Option<Anchor>, view: Option<OpenView>) {
         self.outside.opened();
+        if self.stamp.get() != crate::linux::stamp() {
+            self.reload();
+        }
         if let Some(name) = anchor.as_ref().and_then(|a| a.monitor.clone()) {
             if let Some(m) = find_monitor(&name) {
                 self.window.set_monitor(Some(&m));
@@ -1186,7 +1265,7 @@ impl Drawer {
         if !was_visible {
             bar_anchor::drawers::opened("timetable");
             self.spring.play_in(0);
-            send_quiet(Request::BoardVisible { visible: true });
+            tell(Request::BoardVisible { visible: true });
         }
     }
 
@@ -1197,6 +1276,7 @@ impl Drawer {
         self.outside.closing();
         // A look at another day is brief: the next open is today again.
         self.offset.set(0);
+        self.scroll.vadjustment().set_value(0.0);
         self.clear_sigs();
         let w = Rc::downgrade(self);
         self.spring.play_out(move || {
@@ -1206,7 +1286,7 @@ impl Drawer {
                 }
             }
         });
-        send_quiet(Request::BoardVisible { visible: false });
+        tell(Request::BoardVisible { visible: false });
     }
 
     /// Joins the meeting on the card. The daemon closes the drawer first
@@ -1219,19 +1299,33 @@ impl Drawer {
         if e.link.is_none() {
             return;
         }
-        send_quiet(Request::Join {
-            key: Some(e.key()),
-            dry_run: false,
-        });
+        send(
+            &self.tx,
+            Request::Join {
+                key: Some(e.key()),
+                dry_run: false,
+            },
+        );
+    }
+
+    /// Events open in Google Calendar: the calendar is one.
+    fn google(&self) -> bool {
+        self.snap.borrow().as_ref().is_some_and(|s| s.google)
     }
 
     /// Opens the card's event in Google Calendar.
     fn edit(&self) {
+        if !self.google() {
+            return;
+        }
         if let Some(e) = self.next_event.borrow().as_ref() {
-            send_quiet(Request::Open {
-                key: Some(e.key()),
-                dry_run: false,
-            });
+            send(
+                &self.tx,
+                Request::Open {
+                    key: Some(e.key()),
+                    dry_run: false,
+                },
+            );
         }
     }
 
@@ -1262,6 +1356,7 @@ impl Drawer {
         self.render_zones(&cfg, zone, now);
         let Some(s) = snap.as_ref() else {
             self.sub.set_label("waiting for the daemon");
+            self.render_notice(None);
             self.next_card.set_visible(false);
             self.focus_card.set_visible(false);
             return;
@@ -1303,6 +1398,7 @@ impl Drawer {
         let today = agenda::on_day(&s.events, local_date(now, zone), zone);
         let timed = today.iter().filter(|e| !e.all_day).count();
         let fresh = match (s.source, s.fetched_at) {
+            _ if !self.connected.get() => "the daemon is not running".to_string(),
             (Source::None, _) => "no calendar configured".to_string(),
             (_, None) if s.error.is_some() => "calendar unreachable".into(),
             (_, None) => "reading the calendar".into(),
@@ -1333,23 +1429,56 @@ impl Drawer {
             State::Focus => "focus".into(),
             State::Offline => "offline".into(),
         });
-        let all: Vec<&str> = today
+        if self.mode.get() == OpenView::Month {
+            self.render_all_day(&today, None);
+        }
+        self.render_notice(Some(s));
+    }
+
+    /// The all-day events of the day on show: today's in the month view.
+    fn render_all_day(&self, on_day: &[&Event], title: Option<&str>) {
+        let all: Vec<&str> = on_day
             .iter()
             .filter(|e| e.all_day)
             .map(|e| e.title_or_default())
             .collect();
+        let text = match title {
+            Some(t) => format!("All day {t}: {}", all.join(" \u{b7} ")),
+            None => format!("All day: {}", all.join(" \u{b7} ")),
+        };
         self.allday.set_visible(!all.is_empty());
-        self.allday
-            .set_label(&format!("All day: {}", all.join(" \u{b7} ")));
+        self.allday.set_label(&text);
+        self.allday.set_tooltip_text(Some(&all.join("\n")));
+    }
+
+    /// What is wrong: just now, with the daemon, the config or the calendar.
+    fn render_notice(&self, s: Option<&Snapshot>) {
         let mut notes = vec![];
-        if let Some(e) = &s.config_error {
-            notes.push(format!("Config problem, using defaults: {e}"));
+        {
+            let mut flash = self.flash.borrow_mut();
+            if flash.as_ref().is_some_and(|(_, t)| t.elapsed() > FLASH) {
+                *flash = None;
+            }
+            notes.extend(flash.as_ref().map(|(e, _)| e.clone()));
         }
-        if let Some(e) = &s.error {
-            notes.push(match s.fetched_at {
-                Some(_) => format!("Calendar refresh failing, showing the last good copy: {e}"),
-                None => format!("Calendar unreachable: {e}"),
-            });
+        if let Some(s) = s {
+            if !self.connected.get() {
+                notes.push("The daemon is not running; this is what it last knew.".into());
+            }
+            if let Some(e) = &s.config_error {
+                notes.push(format!("Config problem, {e}"));
+            }
+            if let Some(e) = &s.error {
+                notes.push(match s.fetched_at {
+                    Some(_) => {
+                        format!("Calendar refresh failing, showing the last good copy: {e}")
+                    }
+                    None => format!("Calendar unreachable: {e}"),
+                });
+            }
+            if !s.warnings.is_empty() {
+                notes.push(format!("Calendar: {}", s.warnings.join("; ")));
+            }
         }
         self.notice.set_visible(!notes.is_empty());
         self.notice.set_label(&notes.join("\n"));
@@ -1463,8 +1592,16 @@ impl Drawer {
             None => kind,
         });
         self.next_title.set_label(e.title_or_default());
-        self.next_title
-            .set_tooltip_text(Some(&format!("{}\n{EDIT_TIP} (e)", e.title_or_default())));
+        if s.google {
+            self.next_title.add_css_class("editable");
+            self.next_title.set_cursor_from_name(Some("pointer"));
+            self.next_title
+                .set_tooltip_text(Some(&format!("{}\n{EDIT_TIP} (e)", e.title_or_default())));
+        } else {
+            self.next_title.remove_css_class("editable");
+            self.next_title.set_cursor_from_name(None);
+            self.next_title.set_tooltip_text(Some(e.title_or_default()));
+        }
         let same_day = local_date(e.start, zone) == local_date(now, zone);
         let range = format!("{} to {}", hhmm(e.start, zone), hhmm(e.end, zone));
         let when = if e.running(now) {
@@ -1472,6 +1609,9 @@ impl Drawer {
                 "{range} \u{b7} {} left",
                 minutes(agenda::minutes_until(e.end, now))
             )
+        } else if e.start <= now {
+            // Just started and without a length.
+            range
         } else if same_day {
             format!(
                 "{range} \u{b7} in {}",
@@ -1492,6 +1632,7 @@ impl Drawer {
         self.next_when.set_tooltip_text(Some(&when));
         self.next_when.set_visible(true);
         let has_link = e.link.is_some();
+        self.join_btn.set_sensitive(self.connected.get());
         self.join_btn.set_visible(has_link);
         self.copy_btn.set_visible(has_link);
         let urgent = matches!(st.state, State::Soon | State::Now);
@@ -1523,33 +1664,34 @@ impl Drawer {
         let day = today
             .checked_add_signed(chrono::Duration::days(offset))
             .unwrap_or(today);
-        let midnight = timetable_core::expand::midnight(day, zone);
+        let start = midnight(day, zone);
         let after = day
             .succ_opt()
-            .map(|d| timetable_core::expand::midnight(d, zone))
-            .unwrap_or(midnight + 86400);
-        let (events, ready) = self.events_in(s, (midnight, after), day);
+            .map(|d| midnight(d, zone))
+            .unwrap_or(start + 86400);
+        let (events, loaded) = self.events_in(s, (start, after), day);
+        let ready = loaded.ready();
         let on_day = agenda::on_day(&events, day, zone);
-        let all_day: Vec<&str> = on_day
-            .iter()
-            .filter(|e| e.all_day)
-            .map(|e| e.title_or_default())
-            .collect();
+        let when = match offset {
+            0 => "today".to_string(),
+            1 => "tomorrow".into(),
+            -1 => "yesterday".into(),
+            2..=6 => day.format("on %A").to_string(),
+            _ => day.format("on %a %b %-d").to_string(),
+        };
+        self.render_all_day(&on_day, (offset != 0).then_some(when.as_str()));
+        let all_day = on_day.iter().any(|e| e.all_day);
         let timed: Vec<&Event> = on_day.into_iter().filter(|e| !e.all_day).collect();
-        // The configured span, widened to fit today's events.
-        let (mut s0, mut s1) = agenda::day_span(day, cfg, zone);
-        for e in &timed {
-            s0 = s0.min(e.start - e.start.rem_euclid(3600));
-            s1 = s1.max(e.end + (3600 - e.end.rem_euclid(3600)) % 3600);
-        }
-        s0 = s0.max(midnight);
-        s1 = s1.min(after).max(s0 + 3600);
+        // The configured span, widened to fit the day's events.
+        let (s0, s1) = view::day_bounds(day, &timed, cfg, zone);
         let view = self.view.get();
         let minute = now / 60;
         let sig = format!(
-            "{view:?}|{offset}|{minute}|{s0}|{s1}|{:?}|{}|{ready}",
+            "{view:?}|{offset}|{minute}|{s0}|{s1}|{:?}|{}|{loaded:?}|{}|{}",
             s.focus,
-            timed.len()
+            timed.len(),
+            s.google,
+            self.connected.get()
         );
         if *self.day_sig.borrow() == sig {
             return;
@@ -1568,6 +1710,8 @@ impl Drawer {
             .sum::<i64>();
         let span = format!("{} TO {}", hhmm(s0, zone), hhmm(s1, zone));
         self.strip_aside.set_label(&match offset.signum() {
+            // Not known yet is not free.
+            0 | 1 if !ready => span,
             0 => format!("{span} \u{b7} {} FREE LEFT", minutes(free).to_uppercase()),
             1 => format!("{span} \u{b7} {} FREE", minutes(free).to_uppercase()),
             _ => span,
@@ -1579,16 +1723,18 @@ impl Drawer {
             zone,
             timed: &timed,
             lanes: agenda::lanes(&timed),
-            gaps: agenda::empty_gaps(&events, ahead, cfg.day.min_gap),
+            gaps: if ready {
+                agenda::empty_gaps(&events, ahead, cfg.day.min_gap)
+            } else {
+                vec![]
+            },
             next: agenda::upcoming(&s.events, now).map(|e| e.key()),
             focus: s.focus.filter(|f| f.running(now)),
+            open: s.google.then_some(&self.tx),
         };
         match view {
             View::Strip => self.render_strip(&d),
-            View::Timeline => {
-                self.render_timeline(&d);
-                return;
-            }
+            View::Timeline => self.render_timeline(&d),
         }
 
         // ---- the rows
@@ -1596,26 +1742,12 @@ impl Drawer {
             self.rows.remove(&c);
         }
         // Today: what is left, plus the one just finished. Another day:
-        // all of it, its all-day events first.
-        if offset != 0 && !all_day.is_empty() {
-            self.rows.append(&label(
-                &format!("All day: {}", all_day.join(" \u{b7} ")),
-                &["dim"],
-            ));
-        }
-        let first = match offset {
-            0 => timed
-                .iter()
-                .position(|e| e.end > now)
-                .unwrap_or(timed.len()),
-            _ => 0,
+        // all of it. The timeline shows them itself.
+        let list = match view {
+            View::Strip => view::listed(&timed, now, offset == 0),
+            View::Timeline => vec![],
         };
-        let from = first.saturating_sub(1);
-        for e in timed
-            .iter()
-            .skip(from)
-            .take(if offset == 0 { 7 } else { 12 })
-        {
+        for e in list {
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
             let t = label(
                 &format!("{} to {}", hhmm(e.start, zone), hhmm(e.end, zone)),
@@ -1651,31 +1783,34 @@ impl Drawer {
             row.append(&t);
             row.append(&title);
             row.append(&kind);
-            row.set_tooltip_text(Some(EDIT_TIP));
-            editable(&row, e.key());
+            if s.google {
+                row.set_tooltip_text(Some(EDIT_TIP));
+                editable(&row, e.key(), &self.tx);
+            }
             self.rows.append(&row);
         }
-        if timed.is_empty() && !ready {
-            self.rows.append(&label(
-                "Reading that day from the calendar\u{2026}",
-                &["dim"],
-            ));
-        } else if timed.is_empty() {
-            let when = match offset {
-                0 => "today".to_string(),
-                1 => "tomorrow".into(),
-                -1 => "yesterday".into(),
-                2..=6 => day.format("on %A").to_string(),
-                _ => day.format("on %a %b %-d").to_string(),
-            };
-            self.rows.append(&label(
-                &format!("Nothing on the calendar {when}."),
-                &["dim"],
-            ));
-        } else if offset == 0 && first == timed.len() {
-            self.rows
-                .append(&label("That was the last one today.", &["dim"]));
+        let note = match loaded {
+            Loaded::Reading if timed.is_empty() => {
+                Some("Reading that day from the calendar\u{2026}".to_string())
+            }
+            Loaded::Failed if timed.is_empty() => {
+                Some("That day could not be read; it is tried again with the calendar.".into())
+            }
+            Loaded::Ready if timed.is_empty() && all_day => {
+                Some(format!("Nothing else on the calendar {when}."))
+            }
+            Loaded::Ready if timed.is_empty() => Some(format!("Nothing on the calendar {when}.")),
+            _ if offset == 0 && timed.iter().all(|e| e.end <= now) => {
+                Some("That was the last one today.".into())
+            }
+            _ => None,
+        };
+        if let Some(n) = note {
+            let l = label(&n, &["dim"]);
+            l.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            self.rows.append(&l);
         }
+        self.rows.set_visible(self.rows.first_child().is_some());
     }
 
     /// The day across the drawer: overlapping events in lanes, every hour
@@ -1905,8 +2040,13 @@ impl Drawer {
         let ws = cfg.week_start();
         let days = agenda::month_grid(cur, ws);
         let span = agenda::grid_span(cur, ws, zone);
-        let (events, ready) = self.events_in(s, span, cur);
-        let sig = format!("{cur}|{today}|{}|{ready}|{}|{ws:?}", now / 60, events.len());
+        let (events, loaded) = self.events_in(s, span, cur);
+        let ready = loaded.ready();
+        let sig = format!(
+            "{cur}|{today}|{}|{loaded:?}|{}|{ws:?}",
+            now / 60,
+            events.len()
+        );
         if *self.month_sig.borrow() == sig {
             return;
         }
@@ -1931,10 +2071,11 @@ impl Drawer {
             })
             .sum();
         self.month_aside
-            .set_label(&match (ready, this_month, ahead) {
-                (false, _, _) => "READING\u{2026}".to_string(),
-                (true, true, _) => format!("{}H FREE LEFT ON WEEKDAYS", free / 60),
-                (true, _, true) => format!("{}H FREE ON WEEKDAYS", free / 60),
+            .set_label(&match (loaded, this_month, ahead) {
+                (Loaded::Reading, _, _) => "READING\u{2026}".to_string(),
+                (Loaded::Failed, _, _) => "COULD NOT BE READ".to_string(),
+                (_, true, _) => format!("{}H FREE LEFT ON WEEKDAYS", free / 60),
+                (_, _, true) => format!("{}H FREE ON WEEKDAYS", free / 60),
                 _ => String::new(),
             });
 
@@ -1959,6 +2100,7 @@ impl Drawer {
             for &day in week {
                 row.append(&self.month_cell(
                     &events,
+                    ready,
                     day,
                     cur,
                     today,
@@ -1982,6 +2124,7 @@ impl Drawer {
     fn month_cell(
         &self,
         events: &[Event],
+        ready: bool,
         day: NaiveDate,
         cur: NaiveDate,
         today: NaiveDate,
@@ -2015,7 +2158,7 @@ impl Drawer {
         let free = label("", &["free"]);
         free.set_hexpand(true);
         free.set_xalign(1.0);
-        if day >= today && (!weekend(day) || !timed.is_empty()) {
+        if ready && day >= today && (!weekend(day) || !timed.is_empty()) {
             let m = agenda::free_minutes(events, span, now, cfg.day.min_gap);
             free.set_label(&short_minutes(m));
         }
@@ -2086,7 +2229,9 @@ impl Drawer {
                 )
             });
         }
-        if on_day.is_empty() {
+        if !ready {
+            tip.push("Not read yet".into());
+        } else if on_day.is_empty() {
             tip.push("Nothing on the calendar".into());
         }
         tip.push("Click to open the day (Enter)".into());
@@ -2155,8 +2300,8 @@ impl Drawer {
         let cur = self.cursor();
         let ws = cfg.week_start();
         let days = agenda::month_grid(cur, ws);
-        let (events, ready) = self.events_in(s, agenda::grid_span(cur, ws, zone), cur);
-        let sig = format!("{cur}|{today}|{ready}|{}|{ws:?}", events.len());
+        let (events, loaded) = self.events_in(s, agenda::grid_span(cur, ws, zone), cur);
+        let sig = format!("{cur}|{today}|{loaded:?}|{}|{ws:?}", events.len());
         if *self.mini_sig.borrow() == sig {
             return;
         }
@@ -2200,6 +2345,7 @@ impl Drawer {
                 "{} \u{b7} {}",
                 day.format("%a %b %-d"),
                 match meetings {
+                    _ if !loaded.ready() => "not read yet".to_string(),
                     0 => "no meetings".to_string(),
                     1 => "1 meeting".into(),
                     n => format!("{n} meetings"),
@@ -2220,6 +2366,7 @@ impl Drawer {
                     .set_label(&format!("UNTIL {}", hhmm(f.end, zone)));
                 self.focus_count.set_visible(true);
                 self.focus_count.set_label(&countdown(f.end - now));
+                self.focus_btn.set_sensitive(self.connected.get());
                 let after = agenda::upcoming(&s.events, f.end - 1)
                     .filter(|e| e.start - f.end <= cfg.focus.lead * 60 + 60);
                 self.focus_text.set_label(&match after {
@@ -2233,7 +2380,6 @@ impl Drawer {
                 });
                 self.focus_btn.set_label("Stop");
                 self.focus_btn.add_css_class("danger");
-                self.focus_btn.set_sensitive(true);
             }
             None => {
                 card.remove_css_class("focus-on");
@@ -2260,7 +2406,7 @@ impl Drawer {
                             text.push_str(&self.long_gap(s, cfg, zone, now));
                         }
                         self.focus_text.set_label(&text);
-                        self.focus_btn.set_sensitive(true);
+                        self.focus_btn.set_sensitive(self.connected.get());
                     }
                     Err(e) => {
                         self.focus_aside.set_label("");
