@@ -1,8 +1,8 @@
 //! A small iCalendar (RFC 5545) reader, enough for a calendar feed: it
 //! unfolds lines, splits properties into name, parameters and value, and
-//! collects each top-level `VEVENT` into a [`RawEvent`]. `VTIMEZONE` blocks
-//! are skipped (zones come from their IANA names), and so are components
-//! nested in an event (a `VALARM` has its own `DESCRIPTION`).
+//! collects each top-level `VEVENT` into a [`RawEvent`]. Zones come from
+//! their names (see [`crate::zones`]), and components nested in an event are
+//! skipped (a `VALARM` has its own `DESCRIPTION`).
 //!
 //! Everything here is a pure function over text, tested against samples in
 //! `fixtures/`. A Google feed is several megabytes with years of history,
@@ -11,11 +11,13 @@
 
 use crate::links;
 use crate::model::Answer;
+use crate::zones;
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use chrono_tz::Tz;
+use std::collections::HashMap;
 
 /// A date or time as the feed wrote it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum When {
     /// `VALUE=DATE`: an all-day date.
     Date(NaiveDate),
@@ -41,6 +43,13 @@ impl When {
     }
 }
 
+/// How long an `RDATE` period runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeriodEnd {
+    At(When),
+    Secs(i64),
+}
+
 /// One `VEVENT`, with values decoded but not yet placed in time.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RawEvent {
@@ -56,13 +65,23 @@ pub struct RawEvent {
     /// The `RRULE` value, without the `RRULE:` name.
     pub rrule: Option<String>,
     pub rdates: Vec<When>,
+    /// The `RDATE`s given as periods, which have an end of their own.
+    pub periods: Vec<(When, PeriodEnd)>,
     pub exdates: Vec<When>,
     pub recurrence_id: Option<When>,
+    /// `RECURRENCE-ID;RANGE=THISANDFUTURE`: every later occurrence too.
+    pub this_and_future: bool,
+    /// `SEQUENCE`: of two copies of one event, the higher is the newer.
+    pub sequence: i64,
     /// The owner's attendee entry says `PARTSTAT=DECLINED`.
     pub declined: bool,
     /// The owner's attendee entry says `TENTATIVE` or `NEEDS-ACTION`.
     pub answer: Answer,
-    /// Attendees besides the owner, rooms and other resources left out.
+    /// The owner is among the attendees.
+    pub listed: bool,
+    /// Attendees besides the owner, rooms and other resources left out. An
+    /// organizer who is not the owner counts even when not listed: some
+    /// feeds hide the guests or list only the owner.
     pub others: usize,
     /// `TRANSP:TRANSPARENT`: shown as free.
     pub transparent: bool,
@@ -83,8 +102,67 @@ pub struct Feed {
     pub owner: Option<String>,
     /// `X-WR-TIMEZONE`: the calendar's own zone.
     pub timezone: Option<String>,
-    /// TZIDs that are not IANA names and were read as local time.
+    /// TZIDs no zone was found for, read as local time.
     pub unknown_zones: Vec<String>,
+    /// Events without a start that could be read.
+    pub undated: usize,
+}
+
+/// A feed's bytes as text: a byte order mark dropped, folded lines joined
+/// (before decoding, since a fold may split a character), and bytes that
+/// are not UTF-8 replaced, so one bad byte costs one letter and not the
+/// calendar. An error says why the bytes are not a whole calendar; nothing
+/// from them is in it.
+pub fn decode(bytes: &[u8]) -> Result<String, String> {
+    let b = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    // Old Macs: CR alone ends a line.
+    let cr_only = !b.contains(&b'\n');
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'\r' if b.get(i + 1) == Some(&b'\n') => {}
+            b'\r' | b'\n' if b[i] == b'\n' || cr_only => {
+                if matches!(b.get(i + 1), Some(b' ' | b'\t')) && !out.is_empty() {
+                    i += 1;
+                } else {
+                    out.push(b'\n');
+                }
+            }
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    let text = String::from_utf8_lossy(&out).into_owned();
+    complete(&text)?;
+    Ok(text)
+}
+
+/// Whether a text is a whole calendar: it opens with `BEGIN:VCALENDAR` and
+/// every one is closed. A sign-in page, an empty answer or a download cut
+/// short must never pass for an empty calendar.
+fn complete(text: &str) -> Result<(), String> {
+    let is = |l: &str, want: &str| l.trim().eq_ignore_ascii_case(want);
+    let first = text.lines().find(|l| !l.trim().is_empty());
+    match first {
+        None => return Err("the calendar is empty".into()),
+        Some(l) if !is(l, "BEGIN:VCALENDAR") => {
+            return Err("the answer is not a calendar (a sign-in page?)".into())
+        }
+        Some(_) => {}
+    }
+    let (mut open, mut closed) = (0, 0);
+    for l in text.lines() {
+        if is(l, "BEGIN:VCALENDAR") {
+            open += 1;
+        } else if is(l, "END:VCALENDAR") {
+            closed += 1;
+        }
+    }
+    if closed < open {
+        return Err("the calendar is cut short".into());
+    }
+    Ok(())
 }
 
 /// Joins folded lines (a line starting with a space or a tab continues the
@@ -190,54 +268,49 @@ pub fn unescape(s: &str) -> String {
     out
 }
 
-/// A few Windows zone names Outlook invites carry, mapped to IANA.
-fn windows_zone(name: &str) -> Option<Tz> {
-    let iana = match name {
-        "Central Standard Time" => "America/Chicago",
-        "Eastern Standard Time" => "America/New_York",
-        "Mountain Standard Time" => "America/Denver",
-        "US Mountain Standard Time" => "America/Phoenix",
-        "Pacific Standard Time" => "America/Los_Angeles",
-        "GMT Standard Time" => "Europe/London",
-        "Greenwich Standard Time" => "Atlantic/Reykjavik",
-        "W. Europe Standard Time" => "Europe/Berlin",
-        "Central European Standard Time" => "Europe/Warsaw",
-        "Central Europe Standard Time" => "Europe/Budapest",
-        "Romance Standard Time" => "Europe/Paris",
-        "FLE Standard Time" => "Europe/Kyiv",
-        "E. Europe Standard Time" => "Europe/Chisinau",
-        "GTB Standard Time" => "Europe/Bucharest",
-        "Israel Standard Time" => "Asia/Jerusalem",
-        "India Standard Time" => "Asia/Kolkata",
-        "China Standard Time" => "Asia/Shanghai",
-        "Tokyo Standard Time" => "Asia/Tokyo",
-        "AUS Eastern Standard Time" => "Australia/Sydney",
-        "UTC" | "Coordinated Universal Time" => "UTC",
-        _ => return None,
-    };
-    iana.parse().ok()
+/// A TEXT value for one line of a bar: control characters (a title can
+/// carry a line break) become spaces and direction overrides are dropped.
+fn one_line(s: &str) -> String {
+    unescape(s)
+        .chars()
+        .filter(|c| !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_string()
 }
 
-/// An IANA zone from a TZID, tolerating a leading `/` (`/mozilla.org/...`
-/// style prefixes keep the IANA name at the end) and Windows names.
-pub fn zone(tzid: &str) -> Option<Tz> {
-    let t = tzid.trim().trim_matches('"');
-    if let Ok(z) = t.parse::<Tz>() {
-        return Some(z);
-    }
-    if let Some(z) = windows_zone(t) {
-        return Some(z);
-    }
-    // "/citadel.org/20250101_1/America/Chicago": try the last two parts.
-    let parts: Vec<&str> = t.split('/').filter(|p| !p.is_empty()).collect();
-    for n in [3, 2] {
-        if parts.len() >= n {
-            if let Ok(z) = parts[parts.len() - n..].join("/").parse::<Tz>() {
-                return Some(z);
-            }
+/// The zones of one feed, each name looked up once.
+#[derive(Debug, Default)]
+pub struct Zones {
+    /// What the feed's own `VTIMEZONE`s describe.
+    described: HashMap<String, Tz>,
+    seen: HashMap<String, Option<Tz>>,
+    pub unknown: Vec<String>,
+}
+
+impl Zones {
+    /// `text` is the unfolded feed.
+    pub fn of(text: &str) -> Zones {
+        Zones {
+            described: zones::described(text),
+            ..Zones::default()
         }
     }
-    None
+
+    fn get(&mut self, id: &str) -> Option<Tz> {
+        if let Some(z) = self.seen.get(id) {
+            return *z;
+        }
+        let z = zones::zone(id)
+            .or_else(|| self.described.get(id.trim()).copied())
+            .or_else(|| zones::fixed(id));
+        if z.is_none() {
+            self.unknown.push(id.to_string());
+        }
+        self.seen.insert(id.to_string(), z);
+        z
+    }
 }
 
 fn date(s: &str) -> Option<NaiveDate> {
@@ -249,12 +322,7 @@ fn datetime(s: &str) -> Option<NaiveDateTime> {
 }
 
 /// One date or date-time value with its `TZID` and `VALUE` parameters.
-pub fn when(
-    value: &str,
-    tzid: Option<&str>,
-    is_date: bool,
-    unknown: &mut Vec<String>,
-) -> Option<When> {
+pub fn when(value: &str, tzid: Option<&str>, is_date: bool, zones: &mut Zones) -> Option<When> {
     let v = value.trim();
     if is_date || (v.len() == 8 && !v.contains('T')) {
         return date(v).map(When::Date);
@@ -264,38 +332,36 @@ pub fn when(
         return Some(When::Utc(t));
     }
     match tzid {
-        Some(id) => match zone(id) {
-            Some(z) => Some(When::Zoned(t, z)),
-            None => {
-                if !unknown.iter().any(|u| u == id) {
-                    unknown.push(id.to_string());
-                }
-                Some(When::Floating(t))
-            }
-        },
+        Some(id) => Some(match zones.get(id) {
+            Some(z) => When::Zoned(t, z),
+            None => When::Floating(t),
+        }),
         None => Some(When::Floating(t)),
     }
 }
 
+/// `start/end` or `start/duration`: an `RDATE` period.
+fn period(value: &str, tzid: Option<&str>, zones: &mut Zones) -> Option<(When, PeriodEnd)> {
+    let (start, end) = value.split_once('/')?;
+    let start = when(start, tzid, false, zones)?;
+    let end = match duration(end) {
+        Some(secs) => PeriodEnd::Secs(secs),
+        None => PeriodEnd::At(when(end, tzid, false, zones)?),
+    };
+    Some((start, end))
+}
+
 /// A list property (`EXDATE`, `RDATE`): comma-separated values sharing the
 /// parameters.
-fn whens(p: &Prop, unknown: &mut Vec<String>) -> Vec<When> {
-    let is_date = p
-        .param("VALUE")
-        .is_some_and(|v| v.eq_ignore_ascii_case("DATE"));
-    if p.param("VALUE")
-        .is_some_and(|v| v.eq_ignore_ascii_case("PERIOD"))
-    {
-        // RDATE periods: keep the start.
-        return p
-            .value
-            .split(',')
-            .filter_map(|v| when(v.split('/').next()?, p.param("TZID"), false, unknown))
-            .collect();
-    }
+fn whens(p: &Prop, zones: &mut Zones) -> Vec<When> {
+    let is = |v: &str| p.param("VALUE").is_some_and(|x| x.eq_ignore_ascii_case(v));
+    let (is_date, is_period) = (is("DATE"), is("PERIOD"));
     p.value
         .split(',')
-        .filter_map(|v| when(v, p.param("TZID"), is_date, unknown))
+        .filter_map(|v| {
+            let v = if is_period { v.split('/').next()? } else { v };
+            when(v, p.param("TZID"), is_date, zones)
+        })
         .collect()
 }
 
@@ -317,7 +383,7 @@ pub fn duration(s: &str) -> Option<i64> {
             _ => {
                 let n: i64 = num.parse().ok()?;
                 num.clear();
-                total += n * match (c, in_time) {
+                let unit = match (c, in_time) {
                     ('W', _) => 7 * 86400,
                     ('D', _) => 86400,
                     ('H', true) => 3600,
@@ -325,6 +391,7 @@ pub fn duration(s: &str) -> Option<i64> {
                     ('S', true) => 1,
                     _ => return None,
                 };
+                total = total.checked_add(n.checked_mul(unit)?)?;
             }
         }
     }
@@ -359,7 +426,8 @@ pub fn parse(text: &str, owner: Option<&str>) -> Feed {
     let mut ev: Option<RawEvent> = None;
     let mut description = String::new();
     let mut conference: Option<String> = None;
-    let mut unknown = vec![];
+    let mut organizer: Option<String> = None;
+    let mut zones = Zones::of(&text);
 
     for line in text.split('\n') {
         if line.is_empty() {
@@ -373,6 +441,7 @@ pub fn parse(text: &str, owner: Option<&str>) -> Feed {
                 ev = Some(RawEvent::default());
                 description.clear();
                 conference = None;
+                organizer = None;
             }
             stack.push(comp);
             continue;
@@ -381,6 +450,18 @@ pub fn parse(text: &str, owner: Option<&str>) -> Feed {
             let comp = stack.pop().unwrap_or_default();
             if comp.eq_ignore_ascii_case("VEVENT") && stack.len() == 1 {
                 if let Some(mut e) = ev.take() {
+                    owner = owner.or_else(|| named_owner(&feed));
+                    if e.others == 0
+                        && owner.is_some()
+                        && organizer
+                            .as_ref()
+                            .is_some_and(|o| owner.as_ref() != Some(o) && o != UNKNOWN_ORGANIZER)
+                    {
+                        e.others = 1;
+                    }
+                    if e.dtstart.is_none() {
+                        feed.undated += 1;
+                    }
                     if let Some((link, kind)) =
                         links::find(conference.as_deref(), &e.location, &description)
                     {
@@ -412,34 +493,40 @@ pub fn parse(text: &str, owner: Option<&str>) -> Feed {
             .is_some_and(|v| v.eq_ignore_ascii_case("DATE"));
         match upper.as_str() {
             "UID" => e.uid = p.value.trim().to_string(),
-            "SUMMARY" => e.summary = unescape(p.value).trim().to_string(),
-            "LOCATION" => e.location = unescape(p.value).trim().to_string(),
+            "SUMMARY" => e.summary = one_line(p.value),
+            "LOCATION" => e.location = one_line(p.value),
             "DESCRIPTION" => description = unescape(p.value),
             "STATUS" => e.status = p.value.trim().to_ascii_uppercase(),
             "TRANSP" => e.transparent = p.value.trim().eq_ignore_ascii_case("TRANSPARENT"),
-            "DTSTART" => e.dtstart = when(p.value, p.param("TZID"), is_date, &mut unknown),
-            "DTEND" => e.dtend = when(p.value, p.param("TZID"), is_date, &mut unknown),
+            "DTSTART" => e.dtstart = when(p.value, p.param("TZID"), is_date, &mut zones),
+            "DTEND" => e.dtend = when(p.value, p.param("TZID"), is_date, &mut zones),
             "DURATION" => e.duration = duration(p.value),
             "RRULE" => e.rrule = Some(p.value.trim().to_string()),
-            "RDATE" => e.rdates.extend(whens(&p, &mut unknown)),
-            "EXDATE" => e.exdates.extend(whens(&p, &mut unknown)),
-            "RECURRENCE-ID" => {
-                e.recurrence_id = when(p.value, p.param("TZID"), is_date, &mut unknown)
+            "RDATE" => {
+                e.rdates.extend(whens(&p, &mut zones));
+                e.periods.extend(
+                    p.value
+                        .split(',')
+                        .filter_map(|v| period(v, p.param("TZID"), &mut zones)),
+                );
             }
+            "EXDATE" => e.exdates.extend(whens(&p, &mut zones)),
+            "RECURRENCE-ID" => {
+                e.recurrence_id = when(p.value, p.param("TZID"), is_date, &mut zones);
+                e.this_and_future = p
+                    .param("RANGE")
+                    .is_some_and(|r| r.eq_ignore_ascii_case("THISANDFUTURE"));
+            }
+            "SEQUENCE" => e.sequence = p.value.trim().parse().unwrap_or(0),
+            "ORGANIZER" => organizer = Some(address(p.value)),
             "X-GOOGLE-CONFERENCE" => conference = Some(p.value.trim().to_string()),
             "ATTENDEE" => {
-                if owner.is_none() {
-                    // A Google primary calendar is named after its owner.
-                    owner = feed
-                        .calname
-                        .as_deref()
-                        .filter(|c| c.contains('@'))
-                        .map(|c| c.trim().to_ascii_lowercase());
-                }
+                owner = owner.or_else(|| named_owner(&feed));
                 let resource = p.param("CUTYPE").is_some_and(|c| {
                     c.eq_ignore_ascii_case("RESOURCE") || c.eq_ignore_ascii_case("ROOM")
                 });
                 if owner.as_deref().is_some_and(|o| address(p.value) == o) {
+                    e.listed = true;
                     match p
                         .param("PARTSTAT")
                         .map(|s| s.to_ascii_uppercase())
@@ -457,14 +544,20 @@ pub fn parse(text: &str, owner: Option<&str>) -> Feed {
             _ => {}
         }
     }
-    feed.unknown_zones = unknown;
-    feed.owner = owner.or_else(|| {
-        feed.calname
-            .as_deref()
-            .filter(|c| c.contains('@'))
-            .map(|c| c.trim().to_ascii_lowercase())
-    });
+    feed.unknown_zones = zones.unknown;
+    feed.owner = owner.or_else(|| named_owner(&feed));
     feed
+}
+
+/// Google's stand-in for the organizer of an imported event.
+const UNKNOWN_ORGANIZER: &str = "unknownorganizer@calendar.google.com";
+
+/// A Google primary calendar is named after its owner.
+fn named_owner(feed: &Feed) -> Option<String> {
+    feed.calname
+        .as_deref()
+        .filter(|c| c.contains('@'))
+        .map(|c| c.trim().to_ascii_lowercase())
 }
 
 #[cfg(test)]
@@ -497,7 +590,7 @@ mod tests {
 
     #[test]
     fn values() {
-        let mut u = vec![];
+        let mut u = Zones::default();
         assert_eq!(
             when("20261110", None, true, &mut u),
             Some(When::Date(NaiveDate::from_ymd_opt(2026, 11, 10).unwrap()))
@@ -523,11 +616,7 @@ mod tests {
             when("20261110T090000", Some("Mars/Olympus"), false, &mut u),
             Some(When::Floating(_))
         ));
-        assert_eq!(u, vec!["Mars/Olympus".to_string()]);
-        assert_eq!(
-            zone("/citadel.org/20250101_1/America/Chicago"),
-            Some(chrono_tz::America::Chicago)
-        );
+        assert_eq!(u.unknown, vec!["Mars/Olympus".to_string()]);
     }
 
     #[test]
@@ -538,6 +627,78 @@ mod tests {
         assert_eq!(duration("-PT15M"), Some(-900));
         assert_eq!(duration("PT"), Some(0));
         assert_eq!(duration("1H"), None);
+        assert_eq!(duration("P9999999999999999W"), None);
+    }
+
+    #[test]
+    fn only_a_whole_calendar_is_read() {
+        let ok = b"\xef\xbb\xbfBEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n";
+        assert_eq!(decode(ok).unwrap(), "BEGIN:VCALENDAR\nEND:VCALENDAR\n");
+        assert!(decode(b"").unwrap_err().contains("empty"));
+        assert!(decode(b"<html>Sign in</html>")
+            .unwrap_err()
+            .contains("not a calendar"));
+        for cut in [
+            "BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMM",
+            "BEGIN:VCALENDAR\n",
+            "BEGIN:VCALENDAR\nEND:VCALENDAR\nBEGIN:VCALENDAR\n",
+        ] {
+            assert!(decode(cut.as_bytes()).unwrap_err().contains("cut short"));
+        }
+        // Old line ends.
+        let t = decode(b"BEGIN:VCALENDAR\rX-A:1\r 2\rEND:VCALENDAR\r").unwrap();
+        assert!(t.contains("X-A:12\n"));
+    }
+
+    #[test]
+    fn bad_bytes_cost_a_letter() {
+        let mut b = b"BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:Caf".to_vec();
+        b.push(0xe9);
+        b.extend(b"\nDTSTART:20261110T150000Z\nEND:VEVENT\nEND:VCALENDAR\n");
+        let f = parse(&decode(&b).unwrap(), None);
+        assert_eq!(f.events[0].summary, "Caf\u{fffd}");
+        // A fold in the middle of a character.
+        let t = "BEGIN:VCALENDAR\r\nX-WR-CALNAME:Caf\u{e9}\r\nEND:VCALENDAR\r\n";
+        let i = t.find('\u{e9}').unwrap() + 1;
+        let mut b = t.as_bytes()[..i].to_vec();
+        b.extend(b"\r\n ");
+        b.extend(&t.as_bytes()[i..]);
+        let f = parse(&decode(&b).unwrap(), None);
+        assert_eq!(f.calname.as_deref(), Some("Caf\u{e9}"));
+    }
+
+    #[test]
+    fn titles_are_one_line() {
+        let f = parse(
+            "BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:One\\nTwo\u{202e}\nEND:VEVENT\nEND:VCALENDAR\n",
+            None,
+        );
+        assert_eq!(f.events[0].summary, "One Two");
+        assert_eq!(f.undated, 1);
+    }
+
+    #[test]
+    fn someone_elses_invitation_has_someone_else_in_it() {
+        let cal = |body: &str| {
+            parse(
+                &format!("BEGIN:VCALENDAR\nX-WR-CALNAME:me@example.com\nBEGIN:VEVENT\n{body}\nEND:VEVENT\nEND:VCALENDAR\n"),
+                None,
+            )
+            .events
+            .remove(0)
+        };
+        let me = "ATTENDEE;PARTSTAT=ACCEPTED:mailto:me@example.com";
+        let e = cal(&format!("ORGANIZER:mailto:boss@example.com\n{me}"));
+        assert_eq!((e.others, e.listed), (1, true));
+        // My own event, and one Google imported.
+        assert_eq!(
+            cal(&format!("ORGANIZER:mailto:Me@example.com\n{me}")).others,
+            0
+        );
+        assert_eq!(
+            cal("ORGANIZER:mailto:unknownorganizer@calendar.google.com").others,
+            0
+        );
     }
 
     #[test]

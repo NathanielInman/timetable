@@ -9,11 +9,12 @@ for whatever you change.
   [bar-anchor](https://github.com/NathanielInman/bar-anchor) crate, pinned by tag in the root `Cargo.toml`.
   Change it there and move the tag; its `Anchor` JSON must stay
   identical across the apps.
-- `timetable-core`: the model, the iCal reader (`ical.rs`), recurrence and
-  placing events in time (`expand.rs`), meeting links and events' Google
-  Calendar pages (`links.rs`), the agenda logic (`agenda.rs`: bar states,
-  gaps, focus plans, Join's target, due reminders), fetching (`fetch.rs`),
-  config, the socket protocol and the waybar reader. No threads, no UI.
+- `timetable-core`: the model, the iCal reader (`ical.rs`), time zone names
+  (`zones.rs`), recurrence and placing events in time (`expand.rs`),
+  meeting links and events' Google Calendar pages (`links.rs`), the agenda
+  logic (`agenda.rs`: bar states, gaps, focus plans, Join's target, due
+  reminders), what the drawer decides before it draws (`view.rs`: hours,
+  the day's list, the months it holds), fetching (`fetch.rs`), config, the socket protocol and the waybar reader. No threads, no UI.
 - `timetable`: the daemon (`daemon.rs`), the waybar line (`bar.rs`), Join
   and notifications (`act.rs`) and the CLI (one binary, `timetable`).
 - `timetable-board`: the Linux GTK4 layer-shell drawer. `anim.rs` and

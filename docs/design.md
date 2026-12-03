@@ -100,21 +100,26 @@ is shortened if a new event now cuts into it.
 
 ## iCal handling
 
-`ical::parse` unfolds lines (CRLF or LF, a leading space or tab continues
-the line), splits each property into name, quoted parameters and value,
-and decodes TEXT escapes. It collects top-level `VEVENT`s only:
-`VTIMEZONE` blocks are skipped (zones come from their names) and so is
-anything nested in an event (a `VALARM` has its own `DESCRIPTION` and
-`SUMMARY`). The description is searched for a link and then dropped.
+`ical::decode` drops a byte order mark, joins folded lines (CRLF, LF or CR
+alone, a leading space or tab continues the line) before decoding, since a
+fold may split a character, and replaces bytes that are not UTF-8: one bad
+byte costs a letter, not the calendar. `ical::parse` splits each property
+into name, quoted parameters and value, and decodes TEXT escapes; titles
+and locations lose control characters and direction overrides. It collects
+top-level `VEVENT`s only: anything nested in an event is skipped (a
+`VALARM` has its own `DESCRIPTION` and `SUMMARY`). The description is
+searched for a link and then dropped.
 
 | Value | Read as |
 |---|---|
 | `VALUE=DATE` | An all-day date, from local midnight to local midnight |
 | `...Z` | UTC |
 | `TZID=America/Chicago` | That IANA zone (chrono-tz, aliases like `Europe/Kiev` included) |
-| `TZID="Central Standard Time"` | A Windows name, mapped to IANA |
-| `TZID=/prefix/America/Chicago` | The IANA name at the end |
-| Unknown `TZID`, or none | Floating: the local zone |
+| `TZID="Central Standard Time"` | A Windows name (CLDR's list, any case) or Outlook's display name, mapped to IANA |
+| `TZID=/prefix/America/Chicago` | The name at the end |
+| Any other `TZID` | What the feed's own `VTIMEZONE` describes: the zone it names, else the one with the same offsets and changes through a year (`zones.rs`); else a plain offset (`GMT-0500`) |
+| No `TZID` | Floating: the local zone |
+| A `TZID` none of that finds | The local zone, with a warning |
 
 `expand::expand` places every event in time for a window (`calendar.past_days`
 back to `calendar.future_days` ahead, local midnights):
@@ -144,8 +149,9 @@ back to `calendar.future_days` ahead, local midnights):
   `NEEDS-ACTION` is `unanswered`; both still show.
 - **Own time:** `TRANSP:TRANSPARENT`, or no attendee besides the owner
   (rooms and other `CUTYPE=RESOURCE` entries do not count; a moved
-  instance without a guest list keeps the series') and no meeting link.
-  The daemon adds titles containing a `calendar.own_time` entry (any case).
+  instance without a guest list keeps the series'), no organizer besides
+  the owner (feeds that hide guests still name one), no meeting link and no
+  invitation left unaccepted. The daemon adds titles containing a `calendar.own_time` entry (any case).
 
 Own time is yours, not a meeting: it is never next, never `soon`, `now`
 or `in`, gets no reminders and counts as free for gaps, "free until" and
