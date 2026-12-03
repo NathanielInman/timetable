@@ -331,7 +331,10 @@ For every timed occurrence and every `reminders.minutes` value (5 and 1),
 a reminder is due from `start - minutes` for 90 seconds. Each wake sends
 the due ones not sent yet with `notify-send --app-name=Timetable
 --urgency=normal`: "Standup in 5 min", "13:00 to 13:15 · Zoom", and a Join
-button when the event has a link. Sent keys (`uid@start#minutes`) go to
+button when the event has a link. The text comes from invitations: it
+follows `--`, so a title is never read as an option, and the body is
+escaped, so it is never markup. More than 5 due at once share one
+notification after the fifth. Sent keys (`uid@start#minutes`) go to
 `reminded.json` and are pruned a day after the event, so a restart never
 repeats one. A reminder missed by more than 90 seconds (the machine slept
 or the daemon was down) is skipped, not sent late. Urgency stays normal so
