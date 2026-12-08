@@ -28,7 +28,10 @@ for whatever you change.
 `cargo clippy --workspace --all-targets -- -D warnings`. The drawer needs
 gtk4-layer-shell; CI gets it from bar-anchor's `gtk4-layer-shell` action,
 and a release is bar-anchor's shared `release.yml`, called after the checks
-(both pinned by the same tag as the crate). The board's stylesheet test
+(both pinned by the same tag as the crate). A release bumps the workspace
+`version` (and the README's "at 0.x" and status badge), adds
+`docs/releases/<version>.md` for the release notes, then pushes tag
+`v<version>`. The board's stylesheet test
 needs a display and skips without one: run it under
 `env -u WAYLAND_DISPLAY GDK_BACKEND=x11 xvfb-run -a cargo test -p timetable-board`.
 

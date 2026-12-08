@@ -4,7 +4,7 @@ name: Release
 # the release every drawer app shares (bar-anchor's release.yml): it checks
 # that the tag is the workspace version, builds and packs both binaries with
 # the README and the license for each Linux target, writes SHA256SUMS and
-# publishes the release.
+# publishes the release with docs/releases/<version>.md as its notes.
 on:
   push:
     tags: ["v*"]
@@ -26,3 +26,4 @@ jobs:
       name: timetable
       bins: timetable timetable-board
       build-args: -p timetable -p timetable-board
+      notes-file: docs/releases/{version}.md
