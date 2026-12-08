@@ -391,7 +391,8 @@ that order. When the daemon goes away the drawer says so, keeps
 what it last knew and turns its buttons off. A config change applies at
 once (`bar_anchor::boot::watch_files` follows a dot-files link and sees an
 editor's save by rename); a config that cannot be read leaves the last good
-one in place. A stylesheet is read when the drawer starts. What
+one in place. A stylesheet edit applies at once too (bar-anchor's `look`
+watches both). What
 the drawer decides before it draws is in `view.rs` in the core, where it is
 tested.
 
@@ -494,8 +495,9 @@ one about to start and the next one `caution`, one starting now and the now
 line `stop`, all-day events and the local clock `violet`. Layers, lowest
 first: the tokens and the base stylesheet, Timetable's `style.css`,
 `theme.font`, `~/.config/bar-anchor/style.css` (every drawer), then
-`~/.config/timetable/style.css`. Both stylesheets are read when the drawer
-starts; `@define-color ba_accent` in one recolors the accent.
+`~/.config/timetable/style.css`. bar-anchor watches both stylesheets and
+reloads one when it changes, so an edit shows without a restart;
+`@define-color ba_accent` in one recolors the accent.
 
 ## Windows and macOS
 

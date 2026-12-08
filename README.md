@@ -375,7 +375,7 @@ every drawer and `~/.config/timetable/style.css` for Timetable alone;
 redefining one of the `@define-color ba_*` tokens (`ba_accent`, `ba_go`,
 `ba_caution`, `ba_stop` and the rest) recolors everything that uses it.
 Timetable's own widgets are in [style.css](crates/timetable-board/src/style.css).
-A stylesheet is read when the drawer starts (`timetable restart`).
+Edits to either stylesheet show as soon as you save, without a restart.
 
 ## Siblings
 
