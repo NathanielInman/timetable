@@ -26,7 +26,11 @@ for whatever you change.
 
 `cargo build --workspace --locked`, `cargo test --workspace --locked` and
 `cargo clippy --workspace --all-targets -- -D warnings`. The drawer needs
-gtk4-layer-shell; `.github/scripts/gtk4-layer-shell.sh` is how CI gets it.
+gtk4-layer-shell; CI gets it from bar-anchor's `gtk4-layer-shell` action,
+and a release is bar-anchor's shared `release.yml`, called after the checks
+(both pinned by the same tag as the crate). The board's stylesheet test
+needs a display and skips without one: run it under
+`env -u WAYLAND_DISPLAY GDK_BACKEND=x11 xvfb-run -a cargo test -p timetable-board`.
 
 Parsers are pure functions over text and are tested against samples in
 `crates/timetable-core/fixtures/`: an anonymized cut of a real Google feed
@@ -97,8 +101,10 @@ The suite targets Linux, Windows and macOS. `platforms` in
 what a port still owes; CI and the pre-push hook hold it to `platforms`.
 
 - Turn the hook on once per clone: `git config core.hooksPath .githooks`.
-  Before a push it runs clippy for every platform listed, and fails when a
-  target is not installed (needs
+  `.githooks/pre-push` is a verbatim copy of bar-anchor's `tools/pre-push`:
+  change it there and copy it out. Before a push it runs rustfmt, then
+  clippy for every platform listed, and skips one whose target is not
+  installed, with a note (install them with
   `rustup target add x86_64-pc-windows-gnu aarch64-apple-darwin` and, for
   crates with C code, `mingw-w64-gcc`). A failure there is a broken build on
   that platform: fix it, don't push past it with `--no-verify`.

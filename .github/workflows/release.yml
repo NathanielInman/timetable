@@ -1,5 +1,10 @@
 name: Release
 
+# On a v* tag: the checks CI runs, on every platform suite.toml lists, then
+# the release every drawer app shares (bar-anchor's release.yml): it checks
+# that the tag is the workspace version, builds and packs both binaries with
+# the README and the license for each Linux target, writes SHA256SUMS and
+# publishes the release.
 on:
   push:
     tags: ["v*"]
@@ -7,87 +12,17 @@ on:
 permissions:
   contents: read
 
-env:
-  CARGO_TERM_COLOR: always
-
 jobs:
-  version:
-    name: the tag is the version
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - run: |
-          python3 - <<'PY'
-          import os, sys, tomllib
-          version = tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"]
-          tag = os.environ["GITHUB_REF_NAME"]
-          if tag != f"v{version}":
-              sys.exit(f"error: the tag is {tag} and Cargo.toml says {version}")
-          PY
-
   checks:
     uses: ./.github/workflows/ci.yml
 
-  build:
-    needs: [version, checks]
-    name: build ${{ matrix.target }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
-          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: ${{ matrix.target }}
-      - name: Libraries
-        run: .github/scripts/gtk4-layer-shell.sh
-      - name: Build
-        env:
-          PKG_CONFIG_PATH: /usr/local/lib/x86_64-linux-gnu/pkgconfig:/usr/local/lib/aarch64-linux-gnu/pkgconfig:/usr/local/lib/pkgconfig
-        run: cargo build --release --locked --target ${{ matrix.target }} -p timetable -p timetable-board
-      - name: Package
-        run: |
-          mkdir dist
-          for b in timetable timetable-board; do cp "target/${{ matrix.target }}/release/$b" dist/; done
-          cp README.md LICENSE dist/
-          tar -czf "timetable-${{ matrix.target }}.tar.gz" -C dist .
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: timetable-${{ matrix.target }}
-          path: timetable-${{ matrix.target }}.tar.gz
-
   release:
-    needs: build
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    # Only this job may write, and only it creates the release.
+    needs: checks
+    uses: NathanielInman/bar-anchor/.github/workflows/release.yml@v0.4.0
+    # Only its publishing job writes.
     permissions:
       contents: write
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          path: artifacts
-          merge-multiple: true
-      - name: Checksums
-        run: |
-          cd artifacts
-          sha256sum timetable-* > SHA256SUMS
-          cat SHA256SUMS
-      - name: Publish the release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release create "$GITHUB_REF_NAME" artifacts/* \
-            --title "Timetable ${GITHUB_REF_NAME#v}" \
-            --generate-notes \
-            --verify-tag
+    with:
+      name: timetable
+      bins: timetable timetable-board
+      build-args: -p timetable -p timetable-board
