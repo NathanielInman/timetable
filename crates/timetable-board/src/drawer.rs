@@ -9,7 +9,9 @@
 
 use crate::canvas::{Axis, Canvas, Place};
 use bar_anchor::drawer::{self as shell, Close, Opening, Presence, ToggleAction};
+use bar_anchor::keys::{self, Nav, NavKeys, Press};
 use bar_anchor::link::Link;
+use bar_anchor::widgets::{clear, label, wrapped, Footer, Header, Notice, Status, Tabs, Tone};
 use bar_anchor::Anchor;
 use chrono::{DateTime, Datelike, NaiveDate, Utc, Weekday};
 use chrono_tz::Tz;
@@ -19,7 +21,6 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::{Rc, Weak};
 use std::time::Duration;
-use std::time::Instant;
 use timetable_core::agenda::{self, Span, State};
 use timetable_core::config::Config;
 use timetable_core::expand::{self, local_date, midnight};
@@ -63,8 +64,6 @@ const MINI_H: i32 = 12;
 const MAX_DAYS: i64 = 36500;
 /// Timetable's own widgets, over bar-anchor's look.
 const APP_CSS: &str = include_str!("style.css");
-/// How long the drawer says what went wrong.
-const FLASH: Duration = Duration::from_secs(8);
 
 /// How the drawer shows the day.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,15 +196,6 @@ fn rule(w: i32, h: i32, class: &str) -> gtk::Box {
     b
 }
 
-fn label(text: &str, classes: &[&str]) -> gtk::Label {
-    let l = gtk::Label::new(Some(text));
-    l.set_xalign(0.0);
-    for c in classes {
-        l.add_css_class(c);
-    }
-    l
-}
-
 fn button(text: &str, tip: &str) -> gtk::Button {
     let b = gtk::Button::with_label(text);
     b.set_tooltip_text(Some(tip));
@@ -279,23 +269,13 @@ fn open_monitor(anchor: Option<&Anchor>, window: &gtk::ApplicationWindow) -> Opt
 /// The drawers' state color for the bar's state: free time and focus are
 /// go, a meeting coming or under way is frost, one about to start caution,
 /// one starting now stop. Own time is go too, softened by `own`.
-fn state_class(state: State) -> &'static str {
+fn status(state: State) -> Status {
     match state {
-        State::Free | State::Focus | State::Own => "go",
-        State::Next | State::In => "frost",
-        State::Soon => "caution",
-        State::Now => "stop",
-        State::Offline => "idle",
-    }
-}
-
-fn set_state_class(w: &impl IsA<gtk::Widget>, state: State) {
-    for c in ["go", "caution", "stop", "frost", "violet", "idle", "own"] {
-        w.remove_css_class(c);
-    }
-    w.add_css_class(state_class(state));
-    if state == State::Own {
-        w.add_css_class("own");
+        State::Free | State::Focus | State::Own => Status::Go,
+        State::Next | State::In => Status::Frost,
+        State::Soon => Status::Caution,
+        State::Now => Status::Stop,
+        State::Offline => Status::Idle,
     }
 }
 
@@ -356,20 +336,6 @@ fn weekend(day: NaiveDate) -> bool {
     matches!(day.weekday(), Weekday::Sat | Weekday::Sun)
 }
 
-/// A button whose label carries its key: `Month  m`.
-fn keyed_button(text: &str, key: &str, tip: &str) -> gtk::Button {
-    let b = gtk::Button::new();
-    let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    row.append(&label(text, &[]));
-    let k = label(key, &["k"]);
-    k.set_valign(gtk::Align::Center);
-    row.append(&k);
-    b.set_child(Some(&row));
-    b.set_tooltip_text(Some(tip));
-    b.set_focus_on_click(false);
-    b
-}
-
 /// A row of small buttons styled like the day's.
 fn nav_box(buttons: &[&gtk::Button]) -> gtk::Box {
     let b = gtk::Box::new(gtk::Orientation::Horizontal, 4);
@@ -399,14 +365,12 @@ pub struct Drawer {
     cfg: RefCell<Config>,
     /// The daemon answers.
     connected: Cell<bool>,
-    /// Something that just went wrong, and when.
-    flash: RefCell<Option<(String, Instant)>>,
 
-    lamp: gtk::Label,
-    sub: gtk::Label,
-    chip: gtk::Label,
+    header: Header,
     allday: gtk::Label,
-    notice: gtk::Label,
+    /// What went wrong: just now, with the daemon, the config or the
+    /// calendar.
+    notice: Notice,
 
     zones: gtk::Box,
     tiles: RefCell<Vec<ZoneTile>>,
@@ -425,8 +389,8 @@ pub struct Drawer {
     view: Cell<View>,
     /// The day or the month.
     mode: Cell<OpenView>,
-    day_btn: gtk::Button,
-    month_btn: gtk::Button,
+    /// Day | Month.
+    tabs: Tabs<OpenView>,
     /// The cursor, in days from today: the day the day view shows and the
     /// month view outlines. Back to 0 when the drawer closes.
     offset: Cell<i64>,
@@ -453,7 +417,7 @@ pub struct Drawer {
     focus_count: gtk::Label,
     focus_text: gtk::Label,
     focus_btn: gtk::Button,
-    foot: gtk::Label,
+    footer: Footer,
 
     month: gtk::Box,
     month_name: gtk::Label,
@@ -481,42 +445,18 @@ impl Drawer {
     pub fn new(app: &gtk::Application, tx: async_channel::Sender<Msg>) -> Rc<Drawer> {
         let (cfg, _) = Config::load();
 
-        // ---- header
-        let lamp = label("\u{25cf}", &["lamp", "go"]);
-        lamp.set_valign(gtk::Align::Center);
-        let brand = label("TIMETABLE", &["brand"]);
-        let sub = label("", &["sub"]);
-        sub.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        let who = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        who.append(&brand);
-        who.append(&sub);
-        who.set_hexpand(true);
-        let chip = label("free", &["chip", "go"]);
-        chip.set_valign(gtk::Align::Center);
-        let day_btn = keyed_button("Day", "m", "Show the day (m)");
-        let month_btn = keyed_button("Month", "m", "Show the month (m)");
-        let seg = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-        seg.add_css_class("seg");
-        seg.set_valign(gtk::Align::Center);
-        seg.append(&day_btn);
-        seg.append(&month_btn);
-        let header = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-        header.add_css_class("header");
-        header.append(&lamp);
-        header.append(&who);
-        header.append(&seg);
-        header.append(&chip);
+        // ---- header: the lamp, the name over the day, Day | Month, the chip
+        let header = Header::new("TIMETABLE");
+        let tabs = Tabs::new(&[(OpenView::Day, "Day"), (OpenView::Month, "Month")], false);
+        tabs.widget().set_valign(gtk::Align::Center);
+        tabs.select(OpenView::Day);
+        header
+            .root
+            .insert_child_after(tabs.widget(), header.brand.parent().as_ref());
 
-        let allday = label("", &["allday"]);
-        allday.set_wrap(true);
-        allday.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-        allday.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        allday.set_lines(2);
+        let allday = wrapped("", &["allday"], Some(2));
         allday.set_visible(false);
-        let notice = label("", &["notice"]);
-        notice.set_wrap(true);
-        notice.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-        notice.set_visible(false);
+        let notice = Notice::new();
 
         // ---- zones
         let zones = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -608,8 +548,7 @@ impl Drawer {
         frow.append(&fl);
         frow.append(&focus_aside);
         let focus_count = label("", &["countdown"]);
-        let focus_text = label("", &[]);
-        focus_text.set_wrap(true);
+        let focus_text = wrapped("", &[], None);
         let focus_btn = button("Start focus block", "Start or stop a focus block (f)");
         let fbtns = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         fbtns.add_css_class("actions");
@@ -621,8 +560,7 @@ impl Drawer {
         focus_card.append(&focus_text);
         focus_card.append(&fbtns);
 
-        let foot = label("", &["footer"]);
-        foot.set_wrap(true);
+        let footer = Footer::new();
 
         // ---- the month
         let m_prev_year = button("\u{ab}", "The year before (Shift+PgUp)");
@@ -698,9 +636,9 @@ impl Drawer {
 
         let panel = gtk::Box::new(gtk::Orientation::Vertical, 12);
         panel.add_css_class("panel");
-        panel.append(&header);
+        panel.append(&header.root);
         panel.append(&allday);
-        panel.append(&notice);
+        panel.append(notice.widget());
         // Everything between the header and the footer scrolls when the
         // monitor (or `drawer.max_height`) has no room for it.
         let middle = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -713,7 +651,7 @@ impl Drawer {
         scroll.set_vexpand(true);
         scroll.set_child(Some(&middle));
         panel.append(&scroll);
-        panel.append(&foot);
+        panel.append(footer.widget());
 
         // The width is set again as it opens, from `drawer.width` and the
         // monitor it opens on.
@@ -742,10 +680,7 @@ impl Drawer {
             snap: RefCell::new(None),
             cfg: RefCell::new(cfg),
             connected: Cell::new(false),
-            flash: RefCell::new(None),
-            lamp,
-            sub,
-            chip,
+            header,
             allday,
             notice,
             zones,
@@ -762,8 +697,7 @@ impl Drawer {
             next_event: RefCell::new(None),
             view: Cell::new(View::load()),
             mode: Cell::new(OpenView::Day),
-            day_btn,
-            month_btn,
+            tabs,
             offset: Cell::new(0),
             day_name: tl,
             today_btn,
@@ -786,7 +720,7 @@ impl Drawer {
             focus_count,
             focus_text,
             focus_btn,
-            foot,
+            footer,
             month,
             month_name,
             month_aside,
@@ -857,12 +791,7 @@ impl Drawer {
         };
         self.view_btn.set_label(text);
         self.view_btn.set_tooltip_text(Some(tip));
-        let (on, off) = match mode {
-            OpenView::Day => (&self.day_btn, &self.month_btn),
-            OpenView::Month => (&self.month_btn, &self.day_btn),
-        };
-        on.add_css_class("active");
-        off.remove_css_class("active");
+        self.tabs.select(mode);
         self.scroll.vadjustment().set_value(0.0);
         self.clear_sigs();
     }
@@ -1079,21 +1008,24 @@ impl Drawer {
         for b in [&self.today_btn, &self.month_today, &self.mini_today] {
             bind(b, Box::new(|d| d.go_to(d.today_date())));
         }
-        bind(&self.day_btn, Box::new(|d| d.set_mode(OpenView::Day)));
-        bind(&self.month_btn, Box::new(|d| d.set_mode(OpenView::Month)));
+        {
+            let w = Rc::downgrade(self);
+            self.tabs.connect_selected(move |mode| {
+                if let Some(d) = w.upgrade() {
+                    d.set_mode(mode);
+                }
+            });
+        }
         bind(&self.focus_btn, Box::new(|d| d.toggle_focus()));
         {
-            let keys = gtk::EventControllerKey::new();
-            // Before any focused button: Enter and Space belong to the month.
-            keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+            // The drawers' keyboard: taken before any focused button (Enter
+            // and Space belong to the month), chords left to GTK, a held
+            // letter acting once.
             let w = Rc::downgrade(self);
-            keys.connect_key_pressed(move |_, key, _, mods| {
-                let Some(d) = w.upgrade() else {
-                    return glib::Propagation::Proceed;
-                };
-                d.key(key, mods)
+            keys::attach(self.shell.window(), move |p| match w.upgrade() {
+                Some(d) => d.key(p),
+                None => glib::Propagation::Proceed,
             });
-            self.shell.window().add_controller(keys);
         }
         // The clocks and countdowns move while the drawer is open, and only
         // then.
@@ -1144,12 +1076,8 @@ impl Drawer {
                     }
                 }
             }
-            Msg::Failed(e) => {
-                *self.flash.borrow_mut() = Some((e, Instant::now()));
-                if self.shell.is_open() {
-                    self.render();
-                }
-            }
+            // Said for 8 seconds once the drawer is open.
+            Msg::Failed(e) => self.notice.flash(&e, Tone::Error, Tone::Error.lasts()),
             Msg::Link(Link::Event(BoardEvent::Quit)) => {
                 if let Some(app) = self.shell.window().application() {
                     self.quit(&app);
@@ -1191,21 +1119,40 @@ impl Drawer {
         }
     }
 
-    fn key(self: &Rc<Self>, key: gdk::Key, mods: gdk::ModifierType) -> glib::Propagation {
-        let months = if mods.contains(gdk::ModifierType::SHIFT_MASK) {
-            12
-        } else {
-            1
-        };
-        match key {
-            gdk::Key::Escape => self.hide(Close::Escape),
+    fn key(self: &Rc<Self>, p: Press) -> glib::Propagation {
+        let nav = p.nav(NavKeys {
+            tabs: self.tabs.count(),
+            ..NavKeys::default()
+        });
+        if let Some(nav) = nav {
+            match nav {
+                Nav::Close | Nav::Back => {
+                    self.hide(Close::Escape);
+                }
+                Nav::Tab(i) => {
+                    if let Some(mode) = self.tabs.nth(i) {
+                        self.set_mode(mode);
+                    }
+                }
+                Nav::NextTab | Nav::PrevTab => {
+                    let by = if nav == Nav::NextTab { 1 } else { -1 };
+                    if let Some(mode) = self.tabs.step(by) {
+                        self.set_mode(mode);
+                    }
+                }
+                Nav::Filter => return glib::Propagation::Proceed,
+            }
+            return glib::Propagation::Stop;
+        }
+        let months = if p.shift() { 12 } else { 1 };
+        match p.key {
             gdk::Key::m => self.toggle_mode(),
             gdk::Key::Up => self.step_day(-7),
             gdk::Key::Down => self.step_day(7),
             gdk::Key::Page_Up => self.step_month(-months),
             gdk::Key::Page_Down => self.step_month(months),
             gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::space
-                if self.mode.get() == OpenView::Month =>
+                if p.fresh && self.mode.get() == OpenView::Month =>
             {
                 self.set_mode(OpenView::Day)
             }
@@ -1329,7 +1276,7 @@ impl Drawer {
         let now = timetable_core::now_secs();
         self.render_zones(&cfg, zone, now);
         let Some(s) = snap.as_ref() else {
-            self.sub.set_label("waiting for the daemon");
+            self.header.set_sub("waiting for the daemon");
             self.render_notice(None);
             self.next_card.set_visible(false);
             self.focus_card.set_visible(false);
@@ -1350,9 +1297,15 @@ impl Drawer {
         match self.mode.get() {
             OpenView::Month => {
                 self.render_month(s, &cfg, zone, now);
-                self.foot.set_label(
-                    "Esc close \u{b7} arrows move \u{b7} Enter opens the day \u{b7} PgUp PgDn months \u{b7} Shift+PgUp PgDn years \u{b7} t today \u{b7} m the day",
-                );
+                self.footer.set_hints(&[
+                    ("Esc", "close"),
+                    ("arrows", "move"),
+                    ("Enter", "opens the day"),
+                    ("PgUp PgDn", "months"),
+                    ("Shift+PgUp PgDn", "years"),
+                    ("t", "today"),
+                    ("m", "the day"),
+                ]);
             }
             OpenView::Day => {
                 self.render_day(s, &cfg, zone, now);
@@ -1360,10 +1313,23 @@ impl Drawer {
                 if self.view.get() == View::Timeline {
                     self.render_mini(s, &cfg, zone, now);
                 }
-                self.foot.set_label(&format!(
-                    "Esc close \u{b7} j join \u{b7} e edit \u{b7} f focus \u{b7} v view \u{b7} m month \u{b7} \u{2190} \u{2192} days \u{b7} r refresh \u{b7} {}",
-                    cfg.drawer.calendar_hint
-                ));
+                let mut hints = vec![
+                    ("Esc", "close"),
+                    ("j", "join"),
+                    ("e", "edit"),
+                    ("f", "focus"),
+                    ("v", "view"),
+                    ("m", "month"),
+                    ("\u{2190} \u{2192}", "days"),
+                    ("r", "refresh"),
+                ];
+                // "right-click the clock for the month": what to do, then
+                // what it does.
+                let hint = cfg.drawer.calendar_hint.trim();
+                if !hint.is_empty() {
+                    hints.push(hint.split_once(' ').unwrap_or((hint, "")));
+                }
+                self.footer.set_hints(&hints);
             }
         }
     }
@@ -1378,7 +1344,7 @@ impl Drawer {
             (_, None) => "reading the calendar".into(),
             (_, Some(f)) => format!("refreshed {}", ago(now - f as i64)),
         };
-        self.sub.set_label(&format!(
+        self.header.set_sub(&format!(
             "{} \u{b7} {} \u{b7} {fresh}",
             local(now, zone).format("%a %b %-d"),
             match timed {
@@ -1386,14 +1352,12 @@ impl Drawer {
                 n => format!("{n} events"),
             }
         ));
-        set_state_class(&self.lamp, st.state);
-        set_state_class(&self.chip, st.state);
         let until = |e: &Option<Event>| {
             e.as_ref()
                 .map(|e| minutes(agenda::minutes_until(e.start, now)))
                 .unwrap_or_default()
         };
-        self.chip.set_label(&match st.state {
+        let chip = match st.state {
             State::Free => "free".to_string(),
             State::Next | State::Soon => format!("next {}", until(&st.event)),
             State::Now => "starting".into(),
@@ -1401,7 +1365,16 @@ impl Drawer {
             State::Own => "own time".into(),
             State::Focus => "focus".into(),
             State::Offline => "offline".into(),
-        });
+        };
+        self.header.set_tone(status(st.state), &chip);
+        // Own time is go, softer.
+        for w in [&self.header.lamp, &self.header.chip] {
+            if st.state == State::Own {
+                w.add_css_class("own");
+            } else {
+                w.remove_css_class("own");
+            }
+        }
         if self.mode.get() == OpenView::Month {
             self.render_all_day(&today, None);
         }
@@ -1424,25 +1397,21 @@ impl Drawer {
         self.allday.set_tooltip_text(Some(&all.join("\n")));
     }
 
-    /// What is wrong: just now, with the daemon, the config or the calendar.
+    /// What is wrong with the daemon, the config or the calendar. What just
+    /// went wrong (a click, a key) is the notice's flash.
     fn render_notice(&self, s: Option<&Snapshot>) {
-        let mut notes = vec![];
-        {
-            let mut flash = self.flash.borrow_mut();
-            if flash.as_ref().is_some_and(|(_, t)| t.elapsed() > FLASH) {
-                *flash = None;
-            }
-            notes.extend(flash.as_ref().map(|(e, _)| e.clone()));
-        }
+        let offline = s.is_some() && !self.connected.get();
+        self.notice.set_offline(
+            offline.then_some("The daemon is not running; this is what it last knew."),
+        );
+        let mut errors = vec![];
+        let mut warnings = vec![];
         if let Some(s) = s {
-            if !self.connected.get() {
-                notes.push("The daemon is not running; this is what it last knew.".into());
-            }
             if let Some(e) = &s.config_error {
-                notes.push(format!("Config problem, {e}"));
+                errors.push(format!("Config problem, {e}"));
             }
             if let Some(e) = &s.error {
-                notes.push(match s.fetched_at {
+                errors.push(match s.fetched_at {
                     Some(_) => {
                         format!("Calendar refresh failing, showing the last good copy: {e}")
                     }
@@ -1450,11 +1419,19 @@ impl Drawer {
                 });
             }
             if !s.warnings.is_empty() {
-                notes.push(format!("Calendar: {}", s.warnings.join("; ")));
+                warnings.push(format!("Calendar: {}", s.warnings.join("; ")));
             }
         }
-        self.notice.set_visible(!notes.is_empty());
-        self.notice.set_label(&notes.join("\n"));
+        // An error in the error color, a warning alone in the warning's.
+        let tone = if errors.is_empty() {
+            Tone::Info
+        } else {
+            Tone::Error
+        };
+        errors.extend(warnings);
+        let text = errors.join("\n");
+        self.notice
+            .set_standing((!text.is_empty()).then_some((text.as_str(), tone)));
     }
 
     fn render_zones(&self, cfg: &Config, zone: Tz, now: i64) {
@@ -1462,9 +1439,7 @@ impl Drawer {
         let sig = format!("{zones:?}");
         if *self.zones_sig.borrow() != sig {
             *self.zones_sig.borrow_mut() = sig;
-            while let Some(c) = self.zones.first_child() {
-                self.zones.remove(&c);
-            }
+            clear(&self.zones);
             let mut tiles = vec![];
             for (tz, name) in zones {
                 let card = gtk::Box::new(gtk::Orientation::Vertical, 2);
@@ -1711,9 +1686,7 @@ impl Drawer {
         }
 
         // ---- the rows
-        while let Some(c) = self.rows.first_child() {
-            self.rows.remove(&c);
-        }
+        clear(&self.rows);
         // Today: what is left, plus the one just finished. Another day:
         // all of it. The timeline shows them itself.
         let list = match view {
@@ -2052,9 +2025,7 @@ impl Drawer {
                 _ => String::new(),
             });
 
-        while let Some(c) = self.dow.first_child() {
-            self.dow.remove(&c);
-        }
+        clear(&self.dow);
         for d in days.iter().take(7) {
             let l = label(&d.format("%a").to_string().to_uppercase(), &["dow"]);
             if weekend(*d) {
@@ -2063,9 +2034,7 @@ impl Drawer {
             self.dow.append(&l);
         }
 
-        while let Some(c) = self.weeks.first_child() {
-            self.weeks.remove(&c);
-        }
+        clear(&self.weeks);
         let next = agenda::upcoming(&s.events, now).map(|e| e.key());
         for week in days.chunks(7) {
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);

@@ -88,8 +88,8 @@ says what a block would
 be right now ("Free until 16:30: 88 min of focus, warned at 16:28") or
 counts down the one that is running.
 
-**Day | Month** in the header (or <kbd>m</kbd>) swaps the day for the
-month: six weeks, each day a tiny copy of the day strip with its free time,
+**Day | Month** in the header (or <kbd>m</kbd>, <kbd>Tab</kbd>, <kbd>1</kbd>
+and <kbd>2</kbd>) swaps the day for the month: six weeks, each day a tiny copy of the day strip with its free time,
 all-day events as ribbons across the days they cover, today filled and the
 next meeting amber. Point at a day for its events; click it (or
 <kbd>Enter</kbd>) to open it in the day view, and **Month** takes you back.
@@ -106,7 +106,10 @@ day, <kbd>↑</kbd> and <kbd>↓</kbd> a week, <kbd>PgUp</kbd> and
 <kbd>PgDn</kbd> a month (a year with <kbd>Shift</kbd>), <kbd>Enter</kbd>
 opens the outlined day of the month, <kbd>t</kbd> comes back to today,
 <kbd>r</kbd> reads the calendar again, and <kbd>Esc</kbd> or a click outside
-closes it (on Hyprland the click still lands where you aimed it). One date is the cursor for both views: the day the day view
+closes it (on Hyprland the click still lands where you aimed it). The keys
+work the same in every drawer of the family: a letter never acts with
+<kbd>Ctrl</kbd>, <kbd>Alt</kbd> or <kbd>Super</kbd> held, and holding one
+acts once. One date is the cursor for both views: the day the day view
 shows is the day the month outlines.
 
 `timetable agenda` prints today in a terminal (`--days 3`, `--json`).

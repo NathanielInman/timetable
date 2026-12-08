@@ -383,7 +383,11 @@ It is as tall as its content up to `drawer.max_height` of the monitor, and
 past that everything between the header and the footer scrolls.
 
 Anything the daemon could not do for a click or a key shows under the
-header for 8 seconds. When the daemon goes away the drawer says so, keeps
+header for 8 seconds once the drawer is open (`bar_anchor::widgets::Notice`),
+in the error color. The same line otherwise says the daemon is away, else
+what is wrong with the config or the calendar until it is fixed (an error
+in the error color, a warning alone in the warning's): one at a time, in
+that order. When the daemon goes away the drawer says so, keeps
 what it last knew and turns its buttons off. A config change applies at
 once (`bar_anchor::boot::watch_files` follows a dot-files link and sees an
 editor's save by rename); a config that cannot be read leaves the last good
@@ -426,8 +430,8 @@ drawer opens on today again after it closes.
 
 ### The month
 
-A **Day | Month** switch sits in the header beside the chip, in the same
-place in both views; `m` flips it. One date is the cursor for both: the day
+**Day | Month** tabs sit in the header beside the chip, in the same place
+in both views; `m`, Tab and Shift+Tab flip them, and `1` and `2` pick one. One date is the cursor for both: the day
 the day view shows is the day the month outlines (amber), and every way of
 moving (the arrows, `‹` `›`, paging, a click) moves that date.
 
@@ -666,9 +670,16 @@ whether `timetable-board` starts and is the same version.
 | <kbd>r</kbd> | Read the calendar now |
 | <kbd>v</kbd> | Switch the day between the strip and the timeline |
 | <kbd>m</kbd> | Switch between the day and the month |
+| <kbd>Tab</kbd> <kbd>Shift+Tab</kbd> | The other view, as on the Day \| Month tabs |
+| <kbd>1</kbd> <kbd>2</kbd> | The day, the month |
 | <kbd>←</kbd> <kbd>→</kbd> | The day before, the day after |
 | <kbd>↑</kbd> <kbd>↓</kbd> | A week back, a week on |
 | <kbd>PgUp</kbd> <kbd>PgDn</kbd> | A month back, a month on (a year with <kbd>Shift</kbd>) |
 | <kbd>Enter</kbd> <kbd>Space</kbd> | In the month, open the outlined day |
 | <kbd>t</kbd> | Back to today |
 | <kbd>Esc</kbd> | Close |
+
+The keys follow the convention every drawer shares (`bar_anchor::keys`):
+taken before a focused button sees them, so Tab switches the view instead
+of moving the focus; a letter never acts with Ctrl, Alt or Super held (those
+chords are GTK's), and holding one acts once.
