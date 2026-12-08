@@ -17,8 +17,10 @@ for whatever you change.
   the day's list, the months it holds), fetching (`fetch.rs`), config, the socket protocol and the waybar reader. No threads, no UI.
 - `timetable`: the daemon (`daemon.rs`), the waybar line (`bar.rs`), Join
   and notifications (`act.rs`) and the CLI (one binary, `timetable`).
-- `timetable-board`: the Linux GTK4 layer-shell drawer. `anim.rs` and
-  `stage.rs` came from Tannoy's board.
+- `timetable-board`: the Linux GTK4 layer-shell drawer. The window, its
+  placement, the open motion and the click outside are bar-anchor's
+  `drawer` (no scaled drawing: bar-anchor's `motion` says why); `canvas.rs`
+  places the day's events.
 
 ## Build and test
 

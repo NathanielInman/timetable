@@ -7,16 +7,13 @@
 //! and a click on one opens it. One date is the cursor for both: the day
 //! the day view shows is the day the month outlines.
 
-use crate::anim::{Motion, Spring};
 use crate::canvas::{Axis, Canvas, Place};
-use crate::stage::Stage;
-use bar_anchor::outside::Outside;
+use bar_anchor::drawer::{self as shell, Close, Opening};
 use bar_anchor::Anchor;
 use chrono::{DateTime, Datelike, NaiveDate, Utc, Weekday};
 use chrono_tz::Tz;
 use gtk::prelude::*;
 use gtk::{gdk, glib};
-use gtk4_layer_shell::{Edge as LsEdge, Layer, LayerShell};
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::{Rc, Weak};
@@ -258,12 +255,30 @@ fn tell(req: Request) {
     });
 }
 
-fn find_monitor(name: &str) -> Option<gdk::Monitor> {
+/// Without layer-shell (an X11 session) nothing stretches the window over
+/// the monitor: it is the first monitor's size instead.
+fn plain_size() -> (i32, i32) {
+    gdk::Display::default()
+        .and_then(|d| d.monitors().item(0))
+        .and_downcast::<gdk::Monitor>()
+        .map(|m| (m.geometry().width(), m.geometry().height()))
+        .unwrap_or((480, 640))
+}
+
+/// The monitor the drawer opens on: the anchor's, else the one it was on,
+/// else the first.
+fn open_monitor(anchor: Option<&Anchor>, window: &gtk::ApplicationWindow) -> Option<gdk::Monitor> {
+    if let Some(m) = anchor
+        .and_then(|a| a.monitor.as_deref())
+        .and_then(shell::find_monitor)
+    {
+        return Some(m);
+    }
     let display = gdk::Display::default()?;
-    let list = display.monitors();
-    (0..list.n_items())
-        .filter_map(|i| list.item(i).and_downcast::<gdk::Monitor>())
-        .find(|m| m.connector().is_some_and(|c| c == name))
+    window
+        .surface()
+        .and_then(|s| display.monitor_at_surface(&s))
+        .or_else(|| display.monitors().item(0).and_downcast::<gdk::Monitor>())
 }
 
 fn set_state_class(w: &impl IsA<gtk::Widget>, state: &str) {
@@ -369,12 +384,8 @@ struct ZoneTile {
 pub struct Drawer {
     me: RefCell<Weak<Drawer>>,
     tx: async_channel::Sender<Msg>,
-    window: gtk::ApplicationWindow,
-    /// Closes the drawer on an outside press, which still lands.
-    outside: Rc<Outside>,
-    stage: Stage,
-    spring: Spring,
-    visible: Cell<bool>,
+    /// The window, the panel's place and motion, and the click outside.
+    shell: Rc<shell::Drawer>,
     snap: RefCell<Option<Snapshot>>,
     cfg: RefCell<Config>,
     /// The daemon answers.
@@ -462,28 +473,6 @@ pub struct Drawer {
 impl Drawer {
     pub fn new(app: &gtk::Application, tx: async_channel::Sender<Msg>) -> Rc<Drawer> {
         let (cfg, _) = Config::load();
-        let window = gtk::ApplicationWindow::new(app);
-        window.add_css_class("timetable");
-        window.set_decorated(false);
-        window.set_title(Some("Timetable"));
-        window.init_layer_shell();
-        window.set_layer(Layer::Overlay);
-        window.set_namespace(Some("timetable"));
-        for e in [LsEdge::Top, LsEdge::Bottom, LsEdge::Left, LsEdge::Right] {
-            window.set_anchor(e, true);
-        }
-        window.set_exclusive_zone(0);
-        // Without layer-shell (an X11 session) nothing stretches the window
-        // over the monitor: size it to the first one instead.
-        if !gtk4_layer_shell::is_supported() {
-            if let Some(m) = gdk::Display::default()
-                .and_then(|d| d.monitors().item(0))
-                .and_downcast::<gdk::Monitor>()
-            {
-                let g = m.geometry();
-                window.set_default_size(g.width(), g.height());
-            }
-        }
 
         // ---- header
         let lamp = label("\u{25cf}", &["lamp", "free"]);
@@ -718,24 +707,24 @@ impl Drawer {
         panel.append(&scroll);
         panel.append(&foot);
 
-        let spring = Spring::new(&panel, Motion::PANEL);
-        let stage = Stage::new(
-            &spring,
-            cfg.drawer.width,
-            cfg.drawer.max_height,
-            cfg.drawer.gap,
+        // The width is set again as it opens, from `drawer.width` and the
+        // monitor it opens on.
+        let shell = shell::Drawer::new(
+            app,
+            &panel,
+            shell::Options {
+                max_height: cfg.drawer.max_height,
+                gap: cfg.drawer.gap,
+                plain_size: plain_size(),
+                ..shell::Options::new("timetable", "Timetable")
+            },
         );
-        window.set_child(Some(&stage));
+        shell.window().add_css_class("timetable");
 
-        let outside = Outside::new(&window, "timetable");
         let d = Rc::new(Drawer {
             me: RefCell::new(Weak::new()),
             tx,
-            window,
-            outside,
-            stage,
-            spring,
-            visible: Cell::new(false),
+            shell,
             snap: RefCell::new(None),
             cfg: RefCell::new(cfg),
             connected: Cell::new(false),
@@ -895,7 +884,7 @@ impl Drawer {
         self.offset.set(to);
         self.scroll.vadjustment().set_value(0.0);
         self.clear_sigs();
-        if self.visible.get() {
+        if self.shell.is_open() {
             self.render();
         }
     }
@@ -919,7 +908,7 @@ impl Drawer {
             return;
         }
         self.apply_view();
-        if self.visible.get() {
+        if self.shell.is_open() {
             self.render();
         }
     }
@@ -1018,33 +1007,23 @@ impl Drawer {
         self.view.set(view);
         view.save();
         self.apply_view();
-        if self.visible.get() {
+        if self.shell.is_open() {
             self.render();
         }
     }
 
     fn connect(self: &Rc<Self>) {
-        {
-            let w = Rc::downgrade(self);
-            self.stage.connect_outside(move || {
-                if let Some(d) = w.upgrade() {
-                    d.hide();
-                }
-            });
-            let w = Rc::downgrade(self);
-            self.outside.connect(move || {
-                if let Some(d) = w.upgrade() {
-                    d.hide();
-                }
-            });
-            let w = Rc::downgrade(self);
-            self.stage.connect_placed(move |(x, y)| {
-                if let Some(d) = w.upgrade() {
-                    d.spring.set_origin(x, y);
-                    d.outside.placed(d.stage.rect());
-                }
-            });
-        }
+        // However it closes (Esc, a click outside, another drawer), a look
+        // at another day is brief: the next open is today again.
+        let w = Rc::downgrade(self);
+        self.shell.on_close(move |_| {
+            if let Some(d) = w.upgrade() {
+                d.offset.set(0);
+                d.scroll.vadjustment().set_value(0.0);
+                d.clear_sigs();
+                tell(Request::BoardVisible { visible: false });
+            }
+        });
         let bind = |b: &gtk::Button, f: Action| {
             let w = Rc::downgrade(self);
             b.connect_clicked(move |_| {
@@ -1097,7 +1076,7 @@ impl Drawer {
                 };
                 d.key(key, mods)
             });
-            self.window.add_controller(keys);
+            self.shell.window().add_controller(keys);
         }
         // The clocks and countdowns move while the drawer is open.
         let w = Rc::downgrade(self);
@@ -1105,7 +1084,7 @@ impl Drawer {
             let Some(d) = w.upgrade() else {
                 return glib::ControlFlow::Break;
             };
-            if d.visible.get() {
+            if d.shell.is_open() {
                 d.render();
             }
             glib::ControlFlow::Continue
@@ -1126,42 +1105,41 @@ impl Drawer {
     fn reload(&self) {
         self.stamp.set(crate::linux::stamp());
         if let Ok(cfg) = Config::read() {
-            self.stage
-                .set_geometry(cfg.drawer.width, cfg.drawer.max_height, cfg.drawer.gap);
             *self.cfg.borrow_mut() = cfg;
+            self.set_geometry(None);
         }
         crate::linux::apply_styles(&self.cfg.borrow());
         self.drop_ranges();
         self.zones_sig.borrow_mut().clear();
         self.clear_sigs();
-        if self.visible.get() {
+        if self.shell.is_open() {
             self.render();
         }
     }
 
     pub fn handle(self: &Rc<Self>, msg: Msg) {
         match msg {
-            Msg::OtherDrawerOpened => self.hide(),
+            Msg::OtherDrawerOpened => self.hide(Close::OtherDrawer),
             Msg::Disconnected => {
                 if self.connected.replace(false) {
                     self.drop_ranges();
                     self.clear_sigs();
-                    if self.visible.get() {
+                    if self.shell.is_open() {
                         self.render();
                     }
                 }
             }
             Msg::Failed(e) => {
                 *self.flash.borrow_mut() = Some((e, Instant::now()));
-                if self.visible.get() {
+                if self.shell.is_open() {
                     self.render();
                 }
             }
             Msg::Event(BoardEvent::Quit) => {
-                if self.visible.get() {
-                    self.outside.closing();
+                if let Some(o) = self.shell.outside().filter(|_| self.shell.is_open()) {
+                    o.closing();
                 }
-                if let Some(app) = self.window.application() {
+                if let Some(app) = self.shell.window().application() {
                     app.quit();
                 }
             }
@@ -1172,17 +1150,17 @@ impl Drawer {
                 }
                 *self.snap.borrow_mut() = Some(*snapshot);
                 self.clear_sigs();
-                if self.visible.get() {
+                if self.shell.is_open() {
                     self.render();
                 }
             }
             Msg::Event(BoardEvent::Show { anchor, view }) => self.show(anchor, view),
             Msg::Event(BoardEvent::Toggle { anchor, view }) => {
-                if !self.visible.get() {
+                if !self.shell.is_open() {
                     // The click on the clock that just closed it, unless it
                     // asks for the other view: a right click on the clock
                     // while the day is open goes to the month.
-                    let closed = self.outside.swallow_toggle();
+                    let closed = self.shell.outside().is_some_and(|o| o.swallow_toggle());
                     if !closed || view.is_some_and(|v| v != self.mode.get()) {
                         self.show(anchor, view);
                     }
@@ -1190,18 +1168,18 @@ impl Drawer {
                     match view {
                         // The other view was asked for: switch, don't close.
                         Some(v) if v != self.mode.get() => self.set_mode(v),
-                        _ => self.hide(),
+                        _ => self.hide(Close::Asked),
                     }
                 }
             }
             Msg::Range { span, events } => {
                 self.ranges.borrow_mut().answer(span, events);
                 self.clear_sigs();
-                if self.visible.get() {
+                if self.shell.is_open() {
                     self.render();
                 }
             }
-            Msg::Event(BoardEvent::Hide) => self.hide(),
+            Msg::Event(BoardEvent::Hide) => self.hide(Close::Asked),
             Msg::Restyle => self.reload(),
         }
     }
@@ -1213,7 +1191,7 @@ impl Drawer {
             1
         };
         match key {
-            gdk::Key::Escape => self.hide(),
+            gdk::Key::Escape => self.hide(Close::Escape),
             gdk::Key::m => self.toggle_mode(),
             gdk::Key::Up => self.step_day(-7),
             gdk::Key::Down => self.step_day(7),
@@ -1238,55 +1216,44 @@ impl Drawer {
         glib::Propagation::Stop
     }
 
+    /// `drawer.width` in pixels on the monitor the drawer opens on (a
+    /// fraction of it when 1 or less), with the height share and the gap.
+    fn set_geometry(&self, anchor: Option<&Anchor>) {
+        let cfg = self.cfg.borrow();
+        let monitor = open_monitor(anchor, self.shell.window())
+            .map(|m| m.geometry().width() as f64)
+            .unwrap_or(1920.0);
+        self.shell.set_geometry(
+            timetable_core::config::panel_width(cfg.drawer.width, monitor),
+            cfg.drawer.max_height,
+            cfg.drawer.gap,
+        );
+    }
+
     fn show(self: &Rc<Self>, anchor: Option<Anchor>, view: Option<OpenView>) {
-        self.outside.opened();
         if self.stamp.get() != crate::linux::stamp() {
             self.reload();
         }
-        if let Some(name) = anchor.as_ref().and_then(|a| a.monitor.clone()) {
-            if let Some(m) = find_monitor(&name) {
-                self.window.set_monitor(Some(&m));
+        self.set_geometry(anchor.as_ref());
+        let opening = self.shell.open(anchor, |opening| {
+            // A fresh open starts on the day unless the month was asked for.
+            let want = match (opening, view) {
+                (_, Some(v)) => v,
+                (Opening::Fresh, None) => OpenView::Day,
+                (Opening::Again, None) => self.mode.get(),
+            };
+            if self.mode.replace(want) != want {
+                self.apply_view();
             }
-        }
-        self.stage.set_anchor(anchor);
-        // A fresh open starts on the day unless the month was asked for.
-        let want = match (self.visible.get(), view) {
-            (_, Some(v)) => v,
-            (false, None) => OpenView::Day,
-            (true, None) => self.mode.get(),
-        };
-        if self.mode.replace(want) != want {
-            self.apply_view();
-        }
-        let was_visible = self.visible.replace(true);
-        self.render();
-        self.window.set_visible(true);
-        self.window.present();
-        if !was_visible {
-            bar_anchor::drawers::opened("timetable");
-            self.spring.play_in(0);
+            self.render();
+        });
+        if opening == Opening::Fresh {
             tell(Request::BoardVisible { visible: true });
         }
     }
 
-    fn hide(self: &Rc<Self>) {
-        if !self.visible.replace(false) {
-            return;
-        }
-        self.outside.closing();
-        // A look at another day is brief: the next open is today again.
-        self.offset.set(0);
-        self.scroll.vadjustment().set_value(0.0);
-        self.clear_sigs();
-        let w = Rc::downgrade(self);
-        self.spring.play_out(move || {
-            if let Some(d) = w.upgrade() {
-                if !d.visible.get() {
-                    d.window.set_visible(false);
-                }
-            }
-        });
-        tell(Request::BoardVisible { visible: false });
+    fn hide(self: &Rc<Self>, why: Close) {
+        self.shell.close(why);
     }
 
     /// Joins the meeting on the card. The daemon closes the drawer first

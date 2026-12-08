@@ -359,8 +359,9 @@ As in Tannoy: `timetable toggle` asks Hyprland's IPC socket for the cursor,
 its monitor and the bar's layer surface (`bar.namespace`) while the cursor
 is still on the clock, and sends the `Anchor` with the request. The drawer
 covers the monitor with a transparent overlay surface, places the panel
-next to the bar centered on the click (`bar_anchor::place`), and scales it
-open from the click point. Without Hyprland, or with `--center`, it opens
+next to the bar centered on the click (`bar_anchor::place`), and unfolds it
+out of the click point from the bar's side (`bar_anchor::drawer`, the same
+motion in every drawer; nothing is drawn scaled). Without Hyprland, or with `--center`, it opens
 centered.
 
 `Esc` closes the drawer. So does a click anywhere outside the panel, on any
