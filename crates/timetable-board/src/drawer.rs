@@ -33,8 +33,8 @@ pub enum Msg {
     /// Another app's drawer opened: close this one.
     OtherDrawerOpened,
     Event(BoardEvent),
-    /// A watched stylesheet or the config changed.
-    Restyle,
+    /// The config changed.
+    Reload,
     /// The daemon went away.
     Disconnected,
     /// What was asked for could not be done, and why.
@@ -61,6 +61,8 @@ const RIB_H: f64 = 15.0;
 const MINI_H: i32 = 12;
 /// How far the cursor may wander from today, either way.
 const MAX_DAYS: i64 = 36500;
+/// Timetable's own widgets, over bar-anchor's look.
+const APP_CSS: &str = include_str!("style.css");
 /// How long the drawer says what went wrong.
 const FLASH: Duration = Duration::from_secs(8);
 
@@ -281,13 +283,27 @@ fn open_monitor(anchor: Option<&Anchor>, window: &gtk::ApplicationWindow) -> Opt
         .or_else(|| display.monitors().item(0).and_downcast::<gdk::Monitor>())
 }
 
-fn set_state_class(w: &impl IsA<gtk::Widget>, state: &str) {
-    for c in [
-        "free", "next", "soon", "now", "in", "own", "focus", "offline",
-    ] {
+/// The drawers' state color for the bar's state: free time and focus are
+/// go, a meeting coming or under way is frost, one about to start caution,
+/// one starting now stop. Own time is go too, softened by `own`.
+fn state_class(state: State) -> &'static str {
+    match state {
+        State::Free | State::Focus | State::Own => "go",
+        State::Next | State::In => "frost",
+        State::Soon => "caution",
+        State::Now => "stop",
+        State::Offline => "idle",
+    }
+}
+
+fn set_state_class(w: &impl IsA<gtk::Widget>, state: State) {
+    for c in ["go", "caution", "stop", "frost", "violet", "idle", "own"] {
         w.remove_css_class(c);
     }
-    w.add_css_class(state);
+    w.add_css_class(state_class(state));
+    if state == State::Own {
+        w.add_css_class("own");
+    }
 }
 
 fn local(t: i64, zone: Tz) -> DateTime<Tz> {
@@ -364,7 +380,7 @@ fn keyed_button(text: &str, key: &str, tip: &str) -> gtk::Button {
 /// A row of small buttons styled like the day's.
 fn nav_box(buttons: &[&gtk::Button]) -> gtk::Box {
     let b = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-    b.add_css_class("btns");
+    b.add_css_class("actions");
     b.add_css_class("view");
     for x in buttons {
         b.append(*x);
@@ -392,8 +408,8 @@ pub struct Drawer {
     connected: Cell<bool>,
     /// Something that just went wrong, and when.
     flash: RefCell<Option<(String, Instant)>>,
-    /// When the config and the stylesheets last changed, as applied.
-    stamp: Cell<[Option<std::time::SystemTime>; 3]>,
+    /// When the config last changed, as applied.
+    stamp: Cell<[Option<std::time::SystemTime>; 1]>,
 
     lamp: gtk::Label,
     sub: gtk::Label,
@@ -475,7 +491,7 @@ impl Drawer {
         let (cfg, _) = Config::load();
 
         // ---- header
-        let lamp = label("\u{25cf}", &["lamp", "free"]);
+        let lamp = label("\u{25cf}", &["lamp", "go"]);
         lamp.set_valign(gtk::Align::Center);
         let brand = label("TIMETABLE", &["brand"]);
         let sub = label("", &["sub"]);
@@ -484,7 +500,7 @@ impl Drawer {
         who.append(&brand);
         who.append(&sub);
         who.set_hexpand(true);
-        let chip = label("free", &["chip", "free"]);
+        let chip = label("free", &["chip", "go"]);
         chip.set_valign(gtk::Align::Center);
         let day_btn = keyed_button("Day", "m", "Show the day (m)");
         let month_btn = keyed_button("Month", "m", "Show the month (m)");
@@ -494,6 +510,7 @@ impl Drawer {
         seg.append(&day_btn);
         seg.append(&month_btn);
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        header.add_css_class("header");
         header.append(&lamp);
         header.append(&who);
         header.append(&seg);
@@ -533,7 +550,7 @@ impl Drawer {
         );
         let copy_btn = button("Copy link", "Copy the meeting link (c)");
         let btns = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        btns.add_css_class("btns");
+        btns.add_css_class("actions");
         btns.append(&join_btn);
         btns.append(&copy_btn);
         let next_card = gtk::Box::new(gtk::Orientation::Vertical, 5);
@@ -550,21 +567,21 @@ impl Drawer {
         let next_btn = button("\u{203a}", "The day after (\u{2192})");
         let today_btn = button("Today", "Back to today (t)");
         let nav = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-        nav.add_css_class("btns");
+        nav.add_css_class("actions");
         nav.add_css_class("view");
         nav.append(&prev_btn);
         nav.append(&next_btn);
         let tl = label("TODAY", &["t-label", "day-name"]);
         tl.set_hexpand(true);
         let back = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        back.add_css_class("btns");
+        back.add_css_class("actions");
         back.add_css_class("view");
         back.append(&today_btn);
         let strip_aside = label("", &["t-label"]);
         strip_aside.set_valign(gtk::Align::Center);
         let view_btn = button("", "");
         let vbox = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        vbox.add_css_class("btns");
+        vbox.add_css_class("actions");
         vbox.add_css_class("view");
         vbox.append(&view_btn);
         tl.set_valign(gtk::Align::Center);
@@ -574,13 +591,13 @@ impl Drawer {
         trow.append(&strip_aside);
         trow.append(&vbox);
         let strip = Canvas::new();
-        strip.add_css_class("strip");
+        strip.add_css_class("daystrip");
         let hours = Canvas::new();
         hours.set_size_request(HOURS_W, -1);
         let lanes = Canvas::new();
         lanes.set_hexpand(true);
         let timeline = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        timeline.add_css_class("strip");
+        timeline.add_css_class("daystrip");
         timeline.add_css_class("timeline");
         timeline.append(&hours);
         timeline.append(&lanes);
@@ -604,7 +621,7 @@ impl Drawer {
         focus_text.set_wrap(true);
         let focus_btn = button("Start focus block", "Start or stop a focus block (f)");
         let fbtns = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        fbtns.add_css_class("btns");
+        fbtns.add_css_class("actions");
         fbtns.append(&focus_btn);
         let focus_card = gtk::Box::new(gtk::Orientation::Vertical, 6);
         focus_card.add_css_class("card");
@@ -613,7 +630,7 @@ impl Drawer {
         focus_card.append(&focus_text);
         focus_card.append(&fbtns);
 
-        let foot = label("", &["foot"]);
+        let foot = label("", &["footer"]);
         foot.set_wrap(true);
 
         // ---- the month
@@ -719,7 +736,13 @@ impl Drawer {
                 ..shell::Options::new("timetable", "Timetable")
             },
         );
-        shell.window().add_css_class("timetable");
+        bar_anchor::look::install(
+            shell.window(),
+            "timetable",
+            APP_CSS,
+            Some(paths::style_file()),
+        );
+        bar_anchor::look::set_font(cfg.theme.font.as_deref());
 
         let d = Rc::new(Drawer {
             me: RefCell::new(Weak::new()),
@@ -848,8 +871,8 @@ impl Drawer {
             OpenView::Day => (&self.day_btn, &self.month_btn),
             OpenView::Month => (&self.month_btn, &self.day_btn),
         };
-        on.add_css_class("on");
-        off.remove_css_class("on");
+        on.add_css_class("active");
+        off.remove_css_class("active");
         self.scroll.vadjustment().set_value(0.0);
         self.clear_sigs();
     }
@@ -1100,7 +1123,7 @@ impl Drawer {
         );
     }
 
-    /// Takes the config and the stylesheets as they are now. A config that
+    /// Takes the config (and its font) as it is now. A config that
     /// cannot be read leaves the last good one in place, as the daemon does.
     fn reload(&self) {
         self.stamp.set(crate::linux::stamp());
@@ -1108,7 +1131,7 @@ impl Drawer {
             *self.cfg.borrow_mut() = cfg;
             self.set_geometry(None);
         }
-        crate::linux::apply_styles(&self.cfg.borrow());
+        bar_anchor::look::set_font(self.cfg.borrow().theme.font.as_deref());
         self.drop_ranges();
         self.zones_sig.borrow_mut().clear();
         self.clear_sigs();
@@ -1180,7 +1203,7 @@ impl Drawer {
                 }
             }
             Msg::Event(BoardEvent::Hide) => self.hide(Close::Asked),
-            Msg::Restyle => self.reload(),
+            Msg::Reload => self.reload(),
         }
     }
 
@@ -1379,9 +1402,8 @@ impl Drawer {
                 n => format!("{n} events"),
             }
         ));
-        let state = st.state.as_str();
-        set_state_class(&self.lamp, state);
-        set_state_class(&self.chip, state);
+        set_state_class(&self.lamp, st.state);
+        set_state_class(&self.chip, st.state);
         let until = |e: &Option<Event>| {
             e.as_ref()
                 .map(|e| minutes(agenda::minutes_until(e.start, now)))
@@ -1519,18 +1541,18 @@ impl Drawer {
             State::Now | State::In | State::Own => ("NOW", st.event.clone()),
             _ => ("NEXT", upcoming.clone()),
         };
-        for c in ["soon", "now", "own"] {
+        for c in ["caution", "stop", "own"] {
             card.remove_css_class(c);
             self.next_head.remove_css_class(c);
         }
         match st.state {
             State::Soon => {
-                card.add_css_class("soon");
-                self.next_head.add_css_class("soon");
+                card.add_css_class("caution");
+                self.next_head.add_css_class("caution");
             }
             State::Now => {
-                card.add_css_class("now");
-                self.next_head.add_css_class("now");
+                card.add_css_class("stop");
+                self.next_head.add_css_class("stop");
             }
             State::Own => {
                 card.add_css_class("own");
@@ -2409,4 +2431,53 @@ impl Drawer {
 fn cfg_workspace(cfg: &Config) -> Option<String> {
     let ws = cfg.join.workspace.trim();
     (!ws.is_empty()).then(|| ws.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_stylesheet_uses_only_the_drawers_tokens() {
+        let defined: Vec<&str> = bar_anchor::palette::TOKENS
+            .iter()
+            .map(|(n, _)| *n)
+            .collect();
+        // Without the comments.
+        let mut css = String::new();
+        for (i, part) in APP_CSS.split("/*").enumerate() {
+            css.push_str(if i == 0 {
+                part
+            } else {
+                part.split_once("*/").map_or("", |(_, rest)| rest)
+            });
+        }
+        for word in css.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '@')) {
+            if let Some(name) = word.strip_prefix('@') {
+                let token = name.strip_prefix("ba_");
+                assert!(
+                    token.is_some_and(|t| defined.contains(&t)),
+                    "@{name} is not a bar-anchor token"
+                );
+            }
+        }
+    }
+
+    /// GTK reads the stylesheet without an error. Needs a display; skips
+    /// without one.
+    #[test]
+    fn the_stylesheet_parses() {
+        if gtk::init().is_err() {
+            eprintln!("skipped: no display");
+            return;
+        }
+        let errors = Rc::new(RefCell::new(vec![]));
+        let provider = gtk::CssProvider::new();
+        let e = errors.clone();
+        provider.connect_parsing_error(move |_, section, err| {
+            e.borrow_mut().push(format!("{section}: {err}"));
+        });
+        provider.load_from_string(&(bar_anchor::look::base_css() + APP_CSS));
+        assert!(errors.borrow().is_empty(), "{:?}", errors.borrow());
+    }
 }

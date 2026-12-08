@@ -14,5 +14,3 @@
   Zoom, Meet, Teams and Slack huddle links, own time (owner and a room
   only, `TRANSP:TRANSPARENT`, no guests and no link) and `TENTATIVE` and
   `NEEDS-ACTION` answers. Checked against `recurring_ical_events` too.
-- `waybar-platform.css`: the floating "Platform" bar's stylesheet, whose
-  window background is transparent.

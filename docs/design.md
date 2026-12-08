@@ -54,6 +54,7 @@ flowchart LR
 |---|---|---|
 | Config | `~/.config/timetable/config.toml` | `TIMETABLE_CONFIG_DIR` |
 | User stylesheet | `~/.config/timetable/style.css` | `TIMETABLE_CONFIG_DIR` |
+| Every drawer's stylesheet | `~/.config/bar-anchor/style.css` | `XDG_CONFIG_HOME` |
 | Running focus block | `$XDG_STATE_HOME/timetable/focus.json` | `TIMETABLE_STATE_DIR` |
 | Reminders sent | `$XDG_STATE_HOME/timetable/reminded.json` | `TIMETABLE_STATE_DIR` |
 | Drawer's day view | `$XDG_STATE_HOME/timetable/view` (`strip` or `timeline`) | `TIMETABLE_STATE_DIR` |
@@ -383,9 +384,10 @@ past that everything between the header and the footer scrolls.
 
 Anything the daemon could not do for a click or a key shows under the
 header for 8 seconds. When the daemon goes away the drawer says so, keeps
-what it last knew and turns its buttons off. A config or stylesheet change
-applies at once, and is checked for again (links followed) as the drawer
-opens; a config that cannot be read leaves the last good one in place. What
+what it last knew and turns its buttons off. A config change applies at
+once, and is checked for again (links followed) as the drawer opens; a
+config that cannot be read leaves the last good one in place. A stylesheet
+is read when the drawer starts. What
 the drawer decides before it draws is in `view.rs` in the core, where it is
 tested.
 
@@ -478,15 +480,18 @@ resident, so the copy survives it closing.
 
 ## Theme
 
-With `theme.from = "waybar"` the drawer reads waybar's `style.css` like
-Tannoy does: the font, the bar's background and text colors, the first
-module border, the first `:hover` background and every `@define-color`.
-Only the RGB of the bar background is used and the alpha is forced to 1
-(the panel itself is 0.97), so a transparent floating bar still gives an
-opaque drawer. `accent` or `frost` becomes the accent; `green`, `yellow`,
-`red` and `purple` become the free, soon, now and clock colors. Layers,
-lowest first: the built-in `style.css`, the bar-derived tokens,
-`~/.config/timetable/style.css`.
+The drawer wears the look every drawer in the family shares
+(`bar_anchor::look`): its palette as `@ba_` color tokens and a base
+stylesheet for the panel, the header, buttons, the notice, the footer and
+scrollbars. It no longer follows waybar's colors or font. Timetable's
+`style.css` adds only its own widgets, in those tokens, with state colors by
+meaning: free time and focus `go`, a meeting coming or under way `frost`,
+one about to start and the next one `caution`, one starting now and the now
+line `stop`, all-day events and the local clock `violet`. Layers, lowest
+first: the tokens and the base stylesheet, Timetable's `style.css`,
+`theme.font`, `~/.config/bar-anchor/style.css` (every drawer), then
+`~/.config/timetable/style.css`. Both stylesheets are read when the drawer
+starts; `@define-color ba_accent` in one recolors the accent.
 
 ## Windows and macOS
 
@@ -623,9 +628,7 @@ Unix seconds. It never contains the address.
 | `drawer.max_height` | `0.85` | Largest height as a fraction of the monitor |
 | `drawer.gap` | `8` | Gap between the bar and the panel |
 | `drawer.calendar_hint` | `"right-click the clock for the month"` | The footer's last words |
-| `theme.from` | `"waybar"` | `waybar` or `none` |
-| `theme.accent` | none | Overrides the accent color |
-| `theme.font` | none | Overrides the font family |
+| `theme.font` | none | The drawer's font family (monospace by default) |
 
 Unknown keys, unknown zones, a `clock.format` chrono does not know, times
 that are not `HH:MM`, values out of range and a config that is not UTF-8

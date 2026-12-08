@@ -1,84 +1,34 @@
-/* Timetable drawer default theme. With theme.from = "waybar" the bar's own
-   colors and font replace these tokens. Override anything in
-   ~/.config/timetable/style.css; redefining an @define-color token recolors
-   everything that uses it. */
-
-@define-color tt_panel rgba(30, 32, 36, 0.97);
-@define-color tt_well #15171a;
-@define-color tt_border #41464e;
-@define-color tt_fg #c5c8c6;
-@define-color tt_dim #7c838e;
-@define-color tt_tile rgba(255, 255, 255, 0.035);
-@define-color tt_tile_border rgba(255, 255, 255, 0.07);
-@define-color tt_tile_hover #33373d;
-@define-color tt_accent #88c0d0;
-@define-color tt_free #a3be8c;
-@define-color tt_soon #ebcb8b;
-@define-color tt_now #bf616a;
-@define-color tt_clock #b48ead;
-@define-color tt_idle #555b64;
-
-window.timetable {
-  background: transparent;
-  color: @tt_fg;
-  font-family: monospace;
-  font-size: 13px;
-}
-window.timetable * { font-family: inherit; }
-
-.panel {
-  background: @tt_panel;
-  border: 1px solid @tt_border;
-  border-radius: 16px;
-  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(0, 0, 0, 0.35);
-  padding: 14px;
-}
-
-.dim { color: @tt_dim; }
+/* Timetable's own widgets. The panel, header, buttons, footer, notice,
+   scrollbars and the colors come from bar-anchor's look, shared by every
+   drawer; this sheet uses its @ba_ tokens. Override anything for every
+   drawer in ~/.config/bar-anchor/style.css, or for Timetable alone in
+   ~/.config/timetable/style.css. */
 
 /* ---- header ---- */
-.lamp { color: @tt_free; }
-.lamp.next, .lamp.in { color: @tt_accent; }
-.lamp.soon { color: @tt_soon; }
-.lamp.now { color: @tt_now; }
-.lamp.focus { color: @tt_free; }
-.lamp.own { color: alpha(@tt_free, 0.7); }
-.lamp.offline { color: @tt_idle; }
-.brand { font-weight: bold; letter-spacing: 2px; font-size: 12px; }
-.sub { color: @tt_dim; font-size: 11px; }
-.chip {
-  font-size: 11px;
-  font-weight: bold;
-  padding: 2px 9px;
-  border-radius: 999px;
-  color: @tt_free;
-  background: alpha(@tt_free, 0.14);
-}
-.chip.next, .chip.in { color: @tt_accent; background: alpha(@tt_accent, 0.14); }
-.chip.soon { color: @tt_soon; background: alpha(@tt_soon, 0.15); }
-.chip.now { color: @tt_now; background: alpha(@tt_now, 0.18); }
-.chip.offline { color: @tt_dim; background: alpha(@tt_idle, 0.2); }
-.chip.own { color: alpha(@tt_free, 0.85); background: alpha(@tt_free, 0.08); font-weight: normal; }
+/* Your own time: green, softer than free. */
+.header .lamp.own { color: alpha(@ba_go, 0.7); }
+.header .chip.own { color: alpha(@ba_go, 0.85); background: alpha(@ba_go, 0.08); font-weight: normal; }
 
-.allday { color: @tt_clock; font-size: 11.5px; }
-.notice { color: @tt_soon; font-size: 11px; }
+.allday { color: @ba_violet; font-size: 11.5px; }
+/* A warning; an error is @ba_stop (look.css). */
+.notice { color: @ba_caution; }
 
 /* ---- cards ---- */
 .card {
-  background: @tt_tile;
-  border: 1px solid @tt_tile_border;
+  background: @ba_tile;
+  border: 1px solid alpha(@ba_border, 0.45);
   border-radius: 10px;
   padding: 9px 10px;
 }
 .t-label {
-  color: @tt_dim;
+  color: @ba_dim;
   font-size: 10px;
   font-weight: bold;
   letter-spacing: 1px;
 }
-.t-label.soon { color: @tt_soon; }
-.t-label.now { color: @tt_now; }
-.t-label.own { color: alpha(@tt_free, 0.85); }
+.t-label.caution { color: @ba_caution; }
+.t-label.stop { color: @ba_stop; }
+.t-label.own { color: alpha(@ba_go, 0.85); }
 .t-label.day-name { min-width: 92px; }
 
 /* ---- zones ---- */
@@ -88,102 +38,76 @@ window.timetable * { font-family: inherit; }
   font-weight: bold;
   font-feature-settings: "tnum";
 }
-.zone.local .big { color: @tt_clock; }
+.zone.local .big { color: @ba_violet; }
 
 /* ---- next ---- */
-.card.soon { border-color: alpha(@tt_soon, 0.45); background: alpha(@tt_soon, 0.06); }
-.card.now { border-color: alpha(@tt_now, 0.5); background: alpha(@tt_now, 0.07); }
-.card.own { border-color: alpha(@tt_free, 0.3); background: alpha(@tt_free, 0.04); }
+.card.caution { border-color: alpha(@ba_caution, 0.45); background: mix(@ba_tile, @ba_caution, 0.06); }
+.card.stop { border-color: alpha(@ba_stop, 0.5); background: mix(@ba_tile, @ba_stop, 0.07); }
+.card.own { border-color: alpha(@ba_go, 0.3); background: mix(@ba_tile, @ba_go, 0.04); }
 .event-title { font-size: 15px; font-weight: bold; }
-.when { color: @tt_dim; font-size: 11.5px; }
-.then { color: @tt_dim; font-size: 11px; }
+.when { color: @ba_dim; font-size: 11.5px; }
+.then { color: @ba_dim; font-size: 11px; }
 
-.btns button {
-  background: @tt_tile;
-  border: 1px solid @tt_tile_border;
-  border-radius: 8px;
-  box-shadow: none;
-  color: @tt_fg;
-  min-height: 0;
-  min-width: 0;
-  padding: 4px 11px;
-  font-size: 12px;
-}
-.btns button:hover { background: @tt_tile_hover; }
-.btns button.primary {
-  background: @tt_accent;
-  border-color: @tt_accent;
-  color: @tt_well;
-  font-weight: bold;
-}
-.btns button.primary:hover { background: shade(@tt_accent, 1.08); }
-.btns button.danger {
-  background: @tt_now;
-  border-color: @tt_now;
-  color: @tt_well;
-  font-weight: bold;
-}
+/* `view` is also a GTK class, which paints a light background. */
+.actions.view { background: none; }
+.actions.view button { padding: 1px 9px; font-size: 10.5px; }
 
-/* ---- day strip ---- */
-.strip {
-  background: @tt_well;
+/* ---- the day strip ---- */
+.daystrip {
+  background: @ba_well;
   border-radius: 8px;
 }
-.strip .ev {
-  background: alpha(@tt_accent, 0.32);
+.daystrip .ev {
+  background: alpha(@ba_accent, 0.32);
   border-radius: 4px;
-  color: @tt_fg;
+  color: @ba_fg;
   font-size: 10px;
   padding: 0 5px;
 }
-.strip .ev.past { background: alpha(@tt_accent, 0.14); color: @tt_dim; }
-.strip .ev.next { background: @tt_soon; color: @tt_well; font-weight: bold; }
-.strip .ev.current { background: @tt_accent; color: @tt_well; font-weight: bold; }
+.daystrip .ev.past { background: alpha(@ba_accent, 0.14); color: @ba_dim; }
+.daystrip .ev.next { background: @ba_caution; color: @ba_ink; font-weight: bold; }
+.daystrip .ev.current { background: @ba_accent; color: @ba_ink; font-weight: bold; }
 /* Your own time: soft green, never urgent. */
-.strip .ev.own { background: alpha(@tt_free, 0.16); color: @tt_fg; }
-.strip .ev.own.current { background: alpha(@tt_free, 0.32); color: @tt_fg; font-weight: normal; }
-.strip .ev.own.past { background: alpha(@tt_free, 0.08); color: @tt_dim; }
+.daystrip .ev.own { background: alpha(@ba_go, 0.16); color: @ba_fg; }
+.daystrip .ev.own.current { background: alpha(@ba_go, 0.32); color: @ba_fg; font-weight: normal; }
+.daystrip .ev.own.past { background: alpha(@ba_go, 0.08); color: @ba_dim; }
 /* Invitations: maybe is striped, not answered is outlined. Both keep
    their place and color. */
-.strip .ev.maybe {
-  background-image: repeating-linear-gradient(135deg, alpha(@tt_well, 0.38) 0px, alpha(@tt_well, 0.38) 4px, transparent 4px, transparent 8px);
+.daystrip .ev.maybe {
+  background-image: repeating-linear-gradient(135deg, alpha(@ba_well, 0.38) 0px, alpha(@ba_well, 0.38) 4px, transparent 4px, transparent 8px);
   font-style: italic;
 }
-.strip .ev.unanswered {
-  border: 1px dashed alpha(@tt_fg, 0.75);
+.daystrip .ev.unanswered {
+  border: 1px dashed alpha(@ba_fg, 0.75);
   font-style: italic;
 }
-.strip .gap {
-  border: 1px dashed alpha(@tt_dim, 0.7);
+.daystrip .gap {
+  border: 1px dashed alpha(@ba_dim, 0.7);
   border-radius: 4px;
 }
-.strip .gap.focus { border-color: @tt_free; background: alpha(@tt_free, 0.1); }
-.strip .gap label { color: alpha(@tt_free, 0.85); font-size: 9.5px; padding: 0 4px; }
-.strip .grid { background: alpha(@tt_dim, 0.14); }
-.strip .nowline { background: @tt_now; }
-.strip .nowtag {
-  background: @tt_now;
+.daystrip .gap.focus { border-color: @ba_go; background: alpha(@ba_go, 0.1); }
+.daystrip .gap label { color: alpha(@ba_go, 0.85); font-size: 9.5px; padding: 0 4px; }
+.daystrip .grid { background: alpha(@ba_dim, 0.14); }
+.daystrip .nowline { background: @ba_stop; }
+.daystrip .nowtag {
+  background: @ba_stop;
   border-radius: 3px;
-  color: @tt_well;
+  color: @ba_ink;
   font-size: 9px;
   font-weight: bold;
   font-feature-settings: "tnum";
   padding: 0 3px;
 }
-.strip .tick { color: @tt_dim; font-size: 9px; }
+.daystrip .tick { color: @ba_dim; font-size: 9px; }
 
 /* The timeline view: the same day, top to bottom. */
 .timeline .ev { font-size: 10.5px; padding: 2px 6px; }
 .timeline .gap label { padding: 3px 6px; }
 
-/* `view` is also a GTK class, which paints a light background. */
-.btns.view { background: none; }
-.btns.view button { padding: 1px 9px; font-size: 10.5px; }
-
 /* ---- the Day | Month switch: the same place in both views ---- */
 .seg {
-  background: @tt_well;
-  border: 1px solid @tt_tile_border;
+  background: @ba_well;
+  border: 1px solid alpha(@ba_border, 0.45);
   border-radius: 9px;
   padding: 2px;
 }
@@ -192,16 +116,16 @@ window.timetable * { font-family: inherit; }
   border: none;
   border-radius: 7px;
   box-shadow: none;
-  color: @tt_dim;
+  color: @ba_dim;
   min-height: 0;
   min-width: 0;
   padding: 3px 11px;
   font-size: 12px;
   font-weight: bold;
 }
-.seg button:hover { background: @tt_tile_hover; color: @tt_fg; }
-.seg button.on { background: @tt_accent; color: @tt_well; }
-.seg button.on .k { opacity: 0; }
+.seg button:hover { background: @ba_tile_hover; color: @ba_fg; }
+.seg button.active { background: @ba_accent; color: @ba_ink; }
+.seg button.active .k { opacity: 0; }
 /* A key printed on its button. */
 .k {
   font-size: 9.5px;
@@ -213,47 +137,47 @@ window.timetable * { font-family: inherit; }
 }
 
 /* ---- the month ---- */
-.month .month-name { font-size: 11px; color: @tt_fg; }
-.month .free-left { color: @tt_free; }
+.month .month-name { font-size: 11px; color: @ba_fg; }
+.month .free-left { color: @ba_go; }
 .month .dow {
-  color: @tt_dim;
+  color: @ba_dim;
   font-size: 10px;
   font-weight: bold;
   letter-spacing: 1px;
   padding-left: 8px;
 }
-.month .dow.we { color: @tt_idle; }
+.month .dow.we { color: @ba_idle; }
 .month .cell {
-  background: @tt_tile;
-  border: 1px solid @tt_tile_border;
+  background: @ba_tile;
+  border: 1px solid alpha(@ba_border, 0.45);
   border-radius: 8px;
   margin: 2px;
   padding: 4px 6px 5px 6px;
 }
-.month .cell:hover { background: @tt_tile_hover; }
-.month .cell.we { background: alpha(@tt_well, 0.55); }
-.month .cell.we:hover { background: @tt_tile_hover; }
+.month .cell:hover { background: @ba_tile_hover; }
+.month .cell.we { background: alpha(@ba_well, 0.55); }
+.month .cell.we:hover { background: @ba_tile_hover; }
 .month .cell.out { opacity: 0.45; }
-.month .cell.past .num { color: @tt_dim; }
-.month .cell.today { border-color: @tt_accent; background: alpha(@tt_accent, 0.06); }
-.month .cell.today .num { background: @tt_accent; color: @tt_well; border-radius: 5px; padding: 0 5px; }
+.month .cell.past .num { color: @ba_dim; }
+.month .cell.today { border-color: @ba_accent; background: mix(@ba_tile, @ba_accent, 0.06); }
+.month .cell.today .num { background: @ba_accent; color: @ba_ink; border-radius: 5px; padding: 0 5px; }
 /* The cursor: where Enter goes, and the day the day view shows. */
-.month .cell.sel { border-color: alpha(@tt_soon, 0.85); box-shadow: inset 0 0 0 1px alpha(@tt_soon, 0.85); }
+.month .cell.sel { border-color: alpha(@ba_caution, 0.85); box-shadow: inset 0 0 0 1px alpha(@ba_caution, 0.85); }
 .month .num { font-weight: bold; font-size: 12px; font-feature-settings: "tnum"; }
-.month .free { color: @tt_free; font-size: 9.5px; }
-.mini { background: @tt_well; border-radius: 3px; }
-.mini .blk { background: alpha(@tt_accent, 0.6); border-radius: 2px; }
-.mini .blk.own { background: alpha(@tt_free, 0.38); }
+.month .free { color: @ba_go; font-size: 9.5px; }
+.mini { background: @ba_well; border-radius: 3px; }
+.mini .blk { background: alpha(@ba_accent, 0.6); border-radius: 2px; }
+.mini .blk.own { background: alpha(@ba_go, 0.38); }
 .mini .blk.maybe {
-  background-image: repeating-linear-gradient(135deg, alpha(@tt_well, 0.55) 0px, alpha(@tt_well, 0.55) 2px, transparent 2px, transparent 4px);
+  background-image: repeating-linear-gradient(135deg, alpha(@ba_well, 0.55) 0px, alpha(@ba_well, 0.55) 2px, transparent 2px, transparent 4px);
 }
-.mini .blk.unanswered { background: transparent; border: 1px dashed alpha(@tt_fg, 0.7); }
+.mini .blk.unanswered { background: transparent; border: 1px dashed alpha(@ba_fg, 0.7); }
 .mini .blk.past { opacity: 0.4; }
-.mini .blk.next { background: @tt_soon; opacity: 1; }
-.mini .nowline { background: @tt_now; }
+.mini .blk.next { background: @ba_caution; opacity: 1; }
+.mini .nowline { background: @ba_stop; }
 .rib {
-  background: alpha(@tt_clock, 0.22);
-  color: @tt_clock;
+  background: alpha(@ba_violet, 0.22);
+  color: @ba_violet;
   font-size: 9.5px;
   border-radius: 4px;
   padding: 0 6px;
@@ -262,41 +186,39 @@ window.timetable * { font-family: inherit; }
 .rib.cont-r { border-top-right-radius: 0; border-bottom-right-radius: 0; }
 
 /* The month in the timeline's left column. */
-.mm .h { color: @tt_dim; font-size: 9px; font-weight: bold; }
+.mm .h { color: @ba_dim; font-size: 9px; font-weight: bold; }
 .mm .mday { border-radius: 5px; padding: 2px 0 0 0; }
-.mm .mday:hover { background: @tt_tile_hover; }
+.mm .mday:hover { background: @ba_tile_hover; }
 .mm .mday .n { font-size: 11px; font-feature-settings: "tnum"; }
-.mm .mday.we .n { color: @tt_dim; }
-.mm .mday.out .n { color: @tt_idle; }
-.mm .mday.today { background: @tt_accent; }
-.mm .mday.today .n { color: @tt_well; font-weight: bold; }
-.mm .mday.shown { box-shadow: inset 0 0 0 1px @tt_soon; }
-.mm .dots { color: @tt_accent; font-size: 11px; letter-spacing: 1px; min-height: 9px; margin-top: -4px; }
-.mm .mday.today .dots { color: @tt_well; }
+.mm .mday.we .n { color: @ba_dim; }
+.mm .mday.out .n { color: @ba_idle; }
+.mm .mday.today { background: @ba_accent; }
+.mm .mday.today .n { color: @ba_ink; font-weight: bold; }
+.mm .mday.shown { box-shadow: inset 0 0 0 1px @ba_caution; }
+.mm .dots { color: @ba_accent; font-size: 11px; letter-spacing: 1px; min-height: 9px; margin-top: -4px; }
+.mm .mday.today .dots { color: @ba_ink; }
 
 /* ---- the rest of today ---- */
-.rows .time { color: @tt_dim; font-feature-settings: "tnum"; }
-.rows .past { color: @tt_idle; }
-.rows .current { color: @tt_accent; font-weight: bold; }
-.rows .kind { color: @tt_dim; font-size: 11px; }
-.rows .own { color: alpha(@tt_free, 0.85); }
+.rows .time { color: @ba_dim; font-feature-settings: "tnum"; }
+.rows .past { color: @ba_idle; }
+.rows .current { color: @ba_accent; font-weight: bold; }
+.rows .kind { color: @ba_dim; font-size: 11px; }
+.rows .own { color: alpha(@ba_go, 0.85); }
 .rows .maybe, .rows .unanswered { font-style: italic; }
-.rows .unanswered { color: @tt_dim; }
+.rows .unanswered { color: @ba_dim; }
 
 /* ---- focus ---- */
-.card.focus-on { border-color: alpha(@tt_free, 0.45); background: alpha(@tt_free, 0.06); }
-.card.focus-on .t-label.head { color: @tt_free; }
+.card.focus-on { border-color: alpha(@ba_go, 0.45); background: mix(@ba_tile, @ba_go, 0.06); }
+.card.focus-on .t-label.head { color: @ba_go; }
 .countdown {
   font-size: 20px;
   font-weight: bold;
-  color: @tt_free;
+  color: @ba_go;
   font-feature-settings: "tnum";
 }
 
-.foot { color: @tt_dim; font-size: 10.5px; }
-
 /* Events open in Google Calendar on a click. */
-.ev.editable:hover { box-shadow: inset 0 0 0 1px alpha(@tt_fg, 0.55); }
+.ev.editable:hover { box-shadow: inset 0 0 0 1px alpha(@ba_fg, 0.55); }
 .rows > box.editable { border-radius: 4px; margin: 0 -4px; padding: 0 4px; }
-.rows > box.editable:hover { background: alpha(@tt_fg, 0.07); }
+.rows > box.editable:hover { background: alpha(@ba_fg, 0.07); }
 .event-title.editable:hover { text-decoration: underline; }

@@ -359,17 +359,20 @@ gap = 8
 calendar_hint = "right-click the clock for the month"   # the footer's last words
 
 [theme]
-from = "waybar"        # or "none" for the built-in theme
-# accent = "#88c0d0"
-# font = "JetBrains Mono"
+# font = "JetBrains Mono"   # the drawer's font; monospace by default
 ```
 
 A typo in the config keeps the last good one running (or the defaults, if
 there was none), and the bar's tooltip, the drawer and `timetable doctor`
-say what is wrong. `~/.config/timetable/style.css`
-overrides any part of the drawer's look; redefining one of the
-`@define-color tt_*` tokens in [style.css](crates/timetable-board/src/style.css)
-recolors everything that uses it.
+say what is wrong.
+
+The drawer wears the look every drawer in the family shares (bar-anchor's
+`look`), not the bar's. `~/.config/bar-anchor/style.css` overrides it for
+every drawer and `~/.config/timetable/style.css` for Timetable alone;
+redefining one of the `@define-color ba_*` tokens (`ba_accent`, `ba_go`,
+`ba_caution`, `ba_stop` and the rest) recolors everything that uses it.
+Timetable's own widgets are in [style.css](crates/timetable-board/src/style.css).
+A stylesheet is read when the drawer starts (`timetable restart`).
 
 ## Siblings
 
@@ -380,7 +383,7 @@ machine), [Tannoy](https://github.com/NathanielInman/tannoy) (now playing)
 and Signal Box (credentials, part of
 [broker](https://github.com/NathanielInman/credential-broker)). They share
 `bar-anchor`, so every drawer opens from its own icon with the same motion,
-and the same `Anchor` JSON. None of them needs the others.
+look and keys, and the same `Anchor` JSON. None of them needs the others.
 
 ## Cost
 

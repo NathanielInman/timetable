@@ -295,24 +295,20 @@ impl Default for DrawerConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct ThemeConfig {
-    /// `waybar` reads the bar's style.css for font and colors; `none` uses
-    /// the built-in theme.
-    pub from: String,
-    pub accent: Option<String>,
+    /// Ignored. The drawer used to follow waybar's stylesheet; it now wears
+    /// bar-anchor's look like every drawer. Kept so an old config still
+    /// reads.
+    #[serde(skip_serializing)]
+    pub from: Option<toml::Value>,
+    /// Ignored, like `from`: `@define-color ba_accent` in a style.css
+    /// recolors the accent.
+    #[serde(skip_serializing)]
+    pub accent: Option<toml::Value>,
+    /// The drawer's font family; none keeps the drawers' monospace.
     pub font: Option<String>,
-}
-
-impl Default for ThemeConfig {
-    fn default() -> Self {
-        ThemeConfig {
-            from: "waybar".into(),
-            accent: None,
-            font: None,
-        }
-    }
 }
 
 /// The system zone: `TZ`, then the `/etc/localtime` link.
@@ -419,23 +415,6 @@ impl Config {
         }
         if self.calendar.past_days > 366 || self.calendar.future_days > 366 {
             return Err("calendar.past_days and future_days must be at most 366".into());
-        }
-        if !matches!(self.theme.from.as_str(), "waybar" | "none") {
-            return Err(format!(
-                "theme.from: `{}` is not waybar or none",
-                self.theme.from
-            ));
-        }
-        if let Some(a) = &self.theme.accent {
-            let a = a.trim();
-            let hex = a.strip_prefix('#').is_some_and(|h| {
-                matches!(h.len(), 3 | 6 | 8) && h.bytes().all(|b| b.is_ascii_hexdigit())
-            });
-            if !hex && !(a.starts_with("rgb") && a.ends_with(')')) {
-                return Err(
-                    "theme.accent must be #rgb, #rrggbb, #rrggbbaa, rgb() or rgba()".into(),
-                );
-            }
         }
         if self.day_span().0 >= self.day_span().1 {
             return Err("day.start must be before day.end".into());
@@ -573,14 +552,13 @@ mod tests {
             "[focus]\nminutes = -10\n",
             "[bar]\nsoon_minutes = -1\n",
             "[reminders]\nminutes = [-5]\n",
-            "[theme]\nfrom = \"Waybar\"\n",
-            "[theme]\naccent = \"teal\"\n",
         ] {
             assert!(Config::parse(bad).is_err(), "{bad}");
         }
         for ok in [
+            // Ignored now, and still read.
             "[theme]\nfrom = \"none\"\naccent = \"#88c0d0\"\n",
-            "[theme]\naccent = \"rgba(1, 2, 3, 0.5)\"\n",
+            "[theme]\nfrom = \"Waybar\"\naccent = \"teal\"\nfont = \"Iosevka\"\n",
             "[clock]\nformat = \"%A %-d %B %Y %I:%M %p %Z\"\n",
             "[reminders]\nminutes = [0]\n",
         ] {
