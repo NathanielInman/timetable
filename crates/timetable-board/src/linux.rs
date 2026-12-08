@@ -1,120 +1,54 @@
-//! Startup: the daemon subscription, and a file watch that reloads the
-//! drawer when Timetable's config changes. The look is bar-anchor's
+//! Startup, the same as every drawer's (`bar_anchor::boot`): `--version`,
+//! the application, one drawer at a time, SIGTERM, the daemon
+//! subscription (`bar_anchor::link`) and a watch that reloads the drawer
+//! when Timetable's config changes. The look is bar-anchor's
 //! (`look::install` in the drawer).
 
 use crate::drawer::{Drawer, Msg};
+use bar_anchor::{boot, link};
+use gtk::glib;
 use gtk::prelude::*;
-use gtk::{gio, glib};
-use std::cell::RefCell;
-use std::time::Duration;
-use timetable_core::protocol::SubKind;
-
-thread_local! {
-    static WATCHES: RefCell<Vec<gio::FileMonitor>> = const { RefCell::new(Vec::new()) };
-}
-
-/// The files the drawer's behavior comes from.
-fn watched() -> [std::path::PathBuf; 1] {
-    [timetable_core::paths::config_file()]
-}
-
-/// When each watched file last changed, links followed: a drawer about to
-/// show compares it, so it never opens with an old config whatever a file
-/// watch missed.
-pub fn stamp() -> [Option<std::time::SystemTime>; 1] {
-    watched().map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
-}
-
-fn watch(path: std::path::PathBuf, on_change: impl Fn() + Clone + 'static) {
-    // A dot-files link reports nothing when the file it points at changes:
-    // watch that one too.
-    let real = std::fs::canonicalize(&path).ok().filter(|r| *r != path);
-    for path in [Some(path), real].into_iter().flatten() {
-        let on_change = on_change.clone();
-        let file = gio::File::for_path(&path);
-        if let Ok(m) = file.monitor_file(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE) {
-            m.connect_changed(move |_, _, _, ev| {
-                if matches!(
-                    ev,
-                    gio::FileMonitorEvent::ChangesDoneHint
-                        | gio::FileMonitorEvent::Created
-                        | gio::FileMonitorEvent::Deleted
-                ) {
-                    on_change();
-                }
-            });
-            WATCHES.with(|w| w.borrow_mut().push(m));
-        }
-    }
-}
-
-/// Keeps a subscription to the daemon open, reconnecting forever.
-fn connection(tx: async_channel::Sender<Msg>) {
-    loop {
-        if let Ok(events) = timetable_core::protocol::subscribe(SubKind::Board) {
-            for ev in events {
-                match ev {
-                    Ok(e) => {
-                        if tx.send_blocking(Msg::Event(e)).is_err() {
-                            return;
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-            if tx.send_blocking(Msg::Disconnected).is_err() {
-                return;
-            }
-        }
-        std::thread::sleep(Duration::from_millis(800));
-    }
-}
+use timetable_core::protocol::{Event, Request, SubKind};
 
 pub fn main() -> glib::ExitCode {
-    if std::env::args().any(|a| a == "--version" || a == "-V") {
-        println!("timetable-board {}", env!("CARGO_PKG_VERSION"));
+    if boot::version_flag("timetable-board", env!("CARGO_PKG_VERSION")) {
         return glib::ExitCode::SUCCESS;
     }
-    let app = gtk::Application::builder()
-        .application_id("io.github.nathanielinman.Timetable")
-        // The daemon decides when a drawer starts; a second one (a dev build)
-        // must not hand itself to the first over D-Bus.
-        .flags(gio::ApplicationFlags::NON_UNIQUE)
-        .build();
-    let built = std::rc::Rc::new(std::cell::Cell::new(false));
-    app.connect_activate(move |app| {
-        if built.replace(true) {
-            return;
-        }
-        if !gtk4_layer_shell::is_supported() {
+    // Non-unique: the daemon decides when a drawer starts, and a second one
+    // (a dev build) must not hand itself to the first over D-Bus.
+    let app = boot::application("io.github.nathanielinman.Timetable");
+    boot::on_activate_once(&app, |app| {
+        if !bar_anchor::drawer::layer_shell_available() {
             eprintln!("timetable-board: this compositor does not support wlr-layer-shell");
         }
         let (tx, rx) = async_channel::unbounded::<Msg>();
         // One drawer open at a time across the apps: another app's drawer
         // opening closes this one.
-        let drawers = {
-            let tx = tx.clone();
-            bar_anchor::drawers::listen("timetable", move || {
-                let _ = tx.send_blocking(Msg::OtherDrawerOpened);
-            })
-            .inspect_err(|e| eprintln!("timetable-board: {e}"))
-            .ok()
-        };
+        let drawers = boot::join_drawers("timetable", &tx, || Msg::OtherDrawerOpened);
         let drawer = Drawer::new(app, tx.clone());
-        for path in watched() {
-            let tx = tx.clone();
-            watch(path, move || {
-                let _ = tx.send_blocking(Msg::Reload);
-            });
+        {
+            let (drawer, app) = (drawer.clone(), app.clone());
+            boot::on_terminate(move || drawer.quit(&app));
         }
-        std::mem::forget(app.hold());
-        std::thread::spawn(move || connection(tx));
-        glib::spawn_future_local(async move {
-            let _drawers = drawers;
-            while let Ok(msg) = rx.recv().await {
-                drawer.handle(msg);
-            }
-        });
+        // A dot-files link is followed, and an editor's save by rename seen.
+        let watches = {
+            let tx = tx.clone();
+            boot::watch_files([timetable_core::paths::config_file()], move || {
+                let _ = tx.send_blocking(Msg::Reload);
+            })
+        };
+        let sock = timetable_core::paths::socket_path();
+        let hello = serde_json::to_string(&Request::Subscribe {
+            kind: SubKind::Board,
+        })
+        .unwrap_or_default();
+        link::follow(
+            "timetable-board",
+            move || link::connect_unix(&sock, &hello),
+            |line| serde_json::from_str::<Event>(line).ok(),
+            move |l| tx.send_blocking(Msg::Link(l)).is_ok(),
+        );
+        boot::run_loop(rx, (drawers, watches), move |msg| drawer.handle(msg));
     });
     app.run_with_args::<&str>(&[])
 }

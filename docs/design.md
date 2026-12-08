@@ -385,13 +385,13 @@ past that everything between the header and the footer scrolls.
 Anything the daemon could not do for a click or a key shows under the
 header for 8 seconds. When the daemon goes away the drawer says so, keeps
 what it last knew and turns its buttons off. A config change applies at
-once, and is checked for again (links followed) as the drawer opens; a
-config that cannot be read leaves the last good one in place. A stylesheet
-is read when the drawer starts. What
+once (`bar_anchor::boot::watch_files` follows a dot-files link and sees an
+editor's save by rename); a config that cannot be read leaves the last good
+one in place. A stylesheet is read when the drawer starts. What
 the drawer decides before it draws is in `view.rs` in the core, where it is
 tested.
 
-The drawer redraws every second while open. The day runs from `day.start`
+The drawer redraws every second while open, and never while closed. The day runs from `day.start`
 to `day.end`, widened to whole hours that fit today's timed events, and is
 shown one of two ways; a button beside it and `v` switch, and the choice
 is kept in the state directory:
@@ -547,7 +547,9 @@ request. Shapes follow Roundhouse's, Switchyard's and Tannoy's.
 A request line is at most 64 KB.
 
 `quit` stops the daemon and the drawer (`timetable restart`, after an
-upgrade): the drawer gets a `quit` event and exits.
+upgrade): the drawer gets a `quit` event and exits. That exit, and one on
+SIGTERM or SIGINT, gives Hyprland's mouse binds back first
+(`bar_anchor::drawer`).
 
 `toggle` and `show` take an optional `"view":"day"` or `"view":"month"`,
 passed on to the drawer in its `show` and `toggle` events.
@@ -562,7 +564,11 @@ what the agenda holds.
 Replies are `{"ok":true}` with optional `snapshot`, `version`, `message`
 (what a command did) or `error`. A `board` subscription receives
 `{"event":"snapshot","snapshot":{...}}` whenever the snapshot changes
-(ignoring its times), plus `show`, `toggle`, `hide` and `quit` events. A `bar`
+(ignoring its times), plus `show`, `toggle`, `hide` and `quit` events. The
+drawer keeps its subscription through `bar_anchor::link`: it reconnects
+every 800 ms while the daemon is away, skips a line it cannot read (a newer
+daemon's event) instead of dropping the link, and on reconnecting sends
+`board_visible` again when it is open. A `bar`
 subscription receives waybar lines, already formatted, only when they
 change. When a toggle arrives and no drawer is subscribed, the daemon
 starts `timetable-board` (next to `timetable`, else on `PATH`) and holds

@@ -1570,7 +1570,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "gtk4",
- "gtk4-layer-shell",
+ "serde_json",
  "timetable-core",
 ]
 

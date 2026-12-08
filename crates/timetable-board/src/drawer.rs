@@ -8,7 +8,8 @@
 //! the day view shows is the day the month outlines.
 
 use crate::canvas::{Axis, Canvas, Place};
-use bar_anchor::drawer::{self as shell, Close, Opening};
+use bar_anchor::drawer::{self as shell, Close, Opening, Presence, ToggleAction};
+use bar_anchor::link::Link;
 use bar_anchor::Anchor;
 use chrono::{DateTime, Datelike, NaiveDate, Utc, Weekday};
 use chrono_tz::Tz;
@@ -32,11 +33,10 @@ use timetable_core::view::{self, Loaded, RangeCache};
 pub enum Msg {
     /// Another app's drawer opened: close this one.
     OtherDrawerOpened,
-    Event(BoardEvent),
+    /// The daemon's subscription: connected, an event, gone.
+    Link(Link<BoardEvent>),
     /// The config changed.
     Reload,
-    /// The daemon went away.
-    Disconnected,
     /// What was asked for could not be done, and why.
     Failed(String),
     /// The daemon's answer to a `range` request: `None` when it failed.
@@ -250,13 +250,6 @@ fn send(tx: &async_channel::Sender<Msg>, req: Request) {
     });
 }
 
-/// Tells the daemon something nobody is waiting on.
-fn tell(req: Request) {
-    std::thread::spawn(move || {
-        let _ = timetable_core::protocol::request(&req);
-    });
-}
-
 /// Without layer-shell (an X11 session) nothing stretches the window over
 /// the monitor: it is the first monitor's size instead.
 fn plain_size() -> (i32, i32) {
@@ -408,8 +401,6 @@ pub struct Drawer {
     connected: Cell<bool>,
     /// Something that just went wrong, and when.
     flash: RefCell<Option<(String, Instant)>>,
-    /// When the config last changed, as applied.
-    stamp: Cell<[Option<std::time::SystemTime>; 1]>,
 
     lamp: gtk::Label,
     sub: gtk::Label,
@@ -752,7 +743,6 @@ impl Drawer {
             cfg: RefCell::new(cfg),
             connected: Cell::new(false),
             flash: RefCell::new(None),
-            stamp: Cell::new(crate::linux::stamp()),
             lamp,
             sub,
             chip,
@@ -1044,9 +1034,13 @@ impl Drawer {
                 d.offset.set(0);
                 d.scroll.vadjustment().set_value(0.0);
                 d.clear_sigs();
-                tell(Request::BoardVisible { visible: false });
             }
         });
+        // The daemon hears whether the drawer is open, again after it
+        // restarts.
+        self.shell.set_presence(Presence::new(|visible| {
+            let _ = timetable_core::protocol::request(&Request::BoardVisible { visible });
+        }));
         let bind = |b: &gtk::Button, f: Action| {
             let w = Rc::downgrade(self);
             b.connect_clicked(move |_| {
@@ -1101,16 +1095,13 @@ impl Drawer {
             });
             self.shell.window().add_controller(keys);
         }
-        // The clocks and countdowns move while the drawer is open.
+        // The clocks and countdowns move while the drawer is open, and only
+        // then.
         let w = Rc::downgrade(self);
-        glib::timeout_add_local(Duration::from_millis(1000), move || {
-            let Some(d) = w.upgrade() else {
-                return glib::ControlFlow::Break;
-            };
-            if d.shell.is_open() {
+        self.shell.every(Duration::from_secs(1), move || {
+            if let Some(d) = w.upgrade() {
                 d.render();
             }
-            glib::ControlFlow::Continue
         });
     }
 
@@ -1126,7 +1117,6 @@ impl Drawer {
     /// Takes the config (and its font) as it is now. A config that
     /// cannot be read leaves the last good one in place, as the daemon does.
     fn reload(&self) {
-        self.stamp.set(crate::linux::stamp());
         if let Ok(cfg) = Config::read() {
             *self.cfg.borrow_mut() = cfg;
             self.set_geometry(None);
@@ -1143,7 +1133,9 @@ impl Drawer {
     pub fn handle(self: &Rc<Self>, msg: Msg) {
         match msg {
             Msg::OtherDrawerOpened => self.hide(Close::OtherDrawer),
-            Msg::Disconnected => {
+            // A daemon that just came back thinks the drawer is closed.
+            Msg::Link(Link::Up) => self.shell.reconnected(),
+            Msg::Link(Link::Down) => {
                 if self.connected.replace(false) {
                     self.drop_ranges();
                     self.clear_sigs();
@@ -1158,15 +1150,12 @@ impl Drawer {
                     self.render();
                 }
             }
-            Msg::Event(BoardEvent::Quit) => {
-                if let Some(o) = self.shell.outside().filter(|_| self.shell.is_open()) {
-                    o.closing();
-                }
+            Msg::Link(Link::Event(BoardEvent::Quit)) => {
                 if let Some(app) = self.shell.window().application() {
-                    app.quit();
+                    self.quit(&app);
                 }
             }
-            Msg::Event(BoardEvent::Snapshot { snapshot }) => {
+            Msg::Link(Link::Event(BoardEvent::Snapshot { snapshot })) => {
                 self.connected.set(true);
                 if self.ranges_for.replace(snapshot.fetched_at) != snapshot.fetched_at {
                     self.drop_ranges();
@@ -1177,22 +1166,17 @@ impl Drawer {
                     self.render();
                 }
             }
-            Msg::Event(BoardEvent::Show { anchor, view }) => self.show(anchor, view),
-            Msg::Event(BoardEvent::Toggle { anchor, view }) => {
-                if !self.shell.is_open() {
-                    // The click on the clock that just closed it, unless it
-                    // asks for the other view: a right click on the clock
-                    // while the day is open goes to the month.
-                    let closed = self.shell.outside().is_some_and(|o| o.swallow_toggle());
-                    if !closed || view.is_some_and(|v| v != self.mode.get()) {
-                        self.show(anchor, view);
-                    }
-                } else {
-                    match view {
-                        // The other view was asked for: switch, don't close.
-                        Some(v) if v != self.mode.get() => self.set_mode(v),
-                        _ => self.hide(Close::Asked),
-                    }
+            Msg::Link(Link::Event(BoardEvent::Show { anchor, view })) => self.show(anchor, view),
+            Msg::Link(Link::Event(BoardEvent::Toggle { anchor, view })) => {
+                // A toggle naming the other view switches to it, open or
+                // just closed by that same click (a right click on the clock
+                // while the day is open goes to the month).
+                let same_view = view.is_none_or(|v| v == self.mode.get());
+                match self.shell.toggle(same_view) {
+                    ToggleAction::Hide => self.hide(Close::Asked),
+                    ToggleAction::Open => self.show(anchor, view),
+                    ToggleAction::Switch => self.set_mode(view.unwrap_or(OpenView::Day)),
+                    ToggleAction::Ignore => {}
                 }
             }
             Msg::Range { span, events } => {
@@ -1202,7 +1186,7 @@ impl Drawer {
                     self.render();
                 }
             }
-            Msg::Event(BoardEvent::Hide) => self.hide(Close::Asked),
+            Msg::Link(Link::Event(BoardEvent::Hide)) => self.hide(Close::Asked),
             Msg::Reload => self.reload(),
         }
     }
@@ -1254,11 +1238,8 @@ impl Drawer {
     }
 
     fn show(self: &Rc<Self>, anchor: Option<Anchor>, view: Option<OpenView>) {
-        if self.stamp.get() != crate::linux::stamp() {
-            self.reload();
-        }
         self.set_geometry(anchor.as_ref());
-        let opening = self.shell.open(anchor, |opening| {
+        self.shell.open(anchor, |opening| {
             // A fresh open starts on the day unless the month was asked for.
             let want = match (opening, view) {
                 (_, Some(v)) => v,
@@ -1270,13 +1251,16 @@ impl Drawer {
             }
             self.render();
         });
-        if opening == Opening::Fresh {
-            tell(Request::BoardVisible { visible: true });
-        }
     }
 
     fn hide(self: &Rc<Self>, why: Close) {
         self.shell.close(why);
+    }
+
+    /// Gives the mouse binds back to the compositor and quits: a Quit from
+    /// the daemon, SIGTERM or SIGINT.
+    pub fn quit(&self, app: &gtk::Application) {
+        self.shell.quit(app);
     }
 
     /// Joins the meeting on the card. The daemon closes the drawer first
